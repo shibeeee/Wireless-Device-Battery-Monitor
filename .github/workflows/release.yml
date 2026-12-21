@@ -40,7 +40,6 @@ jobs:
             version=1.0.0
             echo 'First release of this fork: Sony WH-1000XM6 support, steadier Razer Viper V3 Pro readings, checks every 15 seconds and no low-battery pop-ups.' > notes.md
           fi
-          printf '\n**Download `BatteryHub.exe` below and run it.** There is nothing to install. The zip holds the same app plus its license.\n' >> notes.md
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       # The "dev" channel keeps the original project's updater from replacing this fork's app.
