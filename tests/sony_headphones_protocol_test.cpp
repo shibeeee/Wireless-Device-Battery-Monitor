@@ -117,7 +117,7 @@ int main() {
     Battery b;
     assert(!ParseBattery(frames[0], b));
     assert(ParseBattery(frames[1], b));
-    assert(b.level == 72 && b.charging && !b.full);
+    assert(b.level == 72 && b.charging && !b.full && b.status == 1);
 
     // Notification of the "with threshold" battery: 100%, charged.
     Bytes ntfy = Encode(kTypeCommand, 0, { kPowerNotifyStatus, kBatteryWithThreshold, 100, 0x03, 30 });

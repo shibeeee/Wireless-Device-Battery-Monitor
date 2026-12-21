@@ -211,9 +211,11 @@ struct Reader {
     SonyHeadphones::Battery battery;
 };
 
-// Every session is extra traffic on the link that carries the music, and the level moves slowly.
-constexpr ULONGLONG kReadEveryMs = 5 * 60 * 1000;
-constexpr ULONGLONG kKeepReadingMs = 15 * 60 * 1000;
+// Read at every poll, so plugging in the charger shows up soon, but not again within the short bursts of
+// polls that device events cause: every session is extra traffic on the link that carries the music.
+constexpr ULONGLONG kMinGapMs = 10 * 1000;
+constexpr ULONGLONG kBackoffMs = 5 * 60 * 1000;      // after three failures in a row
+constexpr ULONGLONG kKeepReadingMs = 3 * 60 * 1000;  // an older one may have the charging state wrong
 
 void Read(std::shared_ptr<Reader> r, ULONGLONG addr) {
     SonyHeadphones::Battery b;
@@ -227,8 +229,7 @@ void Read(std::shared_ptr<Reader> r, ULONGLONG addr) {
         r->readAt = now;
     }
     r->failures = ok ? 0 : r->failures + 1;
-    // After a failure try again at the next poll, but not for ever.
-    r->nextAt = ok || r->failures >= 3 ? now + kReadEveryMs : now;
+    r->nextAt = now + (r->failures >= 3 ? kBackoffMs : kMinGapMs);
     r->busy = false;
     r->finished.notify_all();
 }
@@ -251,7 +252,7 @@ void PollSonyHeadphones(PollContext& ctx) {
             std::thread(Read, r, h.addr).detach();
         }
         // Usually done well within this; otherwise the next poll picks the reading up.
-        if (!r->have) r->finished.wait_for(lock, std::chrono::seconds(3), [&] { return !r->busy; });
+        r->finished.wait_for(lock, std::chrono::seconds(3), [&] { return !r->busy; });
         if (!r->have || GetTickCount64() - r->readAt > kKeepReadingMs) continue;
 
         DeviceStatus s;
@@ -268,6 +269,7 @@ void PollSonyHeadphones(PollContext& ctx) {
     readers.swap(connected);
 }
 
+// Charging status as the headphones send it: 0 not charging, 1 charging, 2 unknown, 3 charged.
 std::wstring DumpSonyHeadphones() {
     std::wstring out = L"\nSony headphones paired with this PC:\n";
     std::vector<Headphones> list = FindHeadphones();
@@ -278,7 +280,7 @@ std::wstring DumpSonyHeadphones() {
         std::wstring why;
         if (!h.classic && !h.le) out += L"\n";
         else if (!StartWinsock()) out += L"  no Winsock\n";
-        else if (ReadBattery(h.addr, b, why)) out += L"  battery " + std::to_wstring(b.level) + L"%" + (b.charging ? L", charging" : L"") + L"\n";
+        else if (ReadBattery(h.addr, b, why)) out += L"  battery " + std::to_wstring(b.level) + L"%" + L", charging status " + std::to_wstring(b.status) + L"\n";
         else out += L"  read failed: " + why + L"\n";
     }
     return out;

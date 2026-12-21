@@ -45,6 +45,7 @@ struct Frame {
 };
 
 struct Battery {
+    std::uint8_t status = 2;  // as sent: 0 not charging, 1 charging, 2 unknown, 3 charged
     int level = -1;
     bool charging = false;
     bool full = false;
@@ -137,6 +138,7 @@ inline bool ParseBattery(const Frame& f, Battery& out) {
     if (p[1] != kBattery && p[1] != kBatteryWithThreshold) return false;
     if (p[2] > 100) return false;
     out.level = p[2];
+    out.status = p[3];
     out.charging = p[3] == 1;
     out.full = p[3] == 3;
     return true;
