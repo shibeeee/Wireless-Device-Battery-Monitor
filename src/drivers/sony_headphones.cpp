@@ -211,9 +211,9 @@ struct Reader {
     SonyHeadphones::Battery battery;
 };
 
-// Read at every poll, so plugging in the charger shows up soon, but not again within the short bursts of
-// polls that device events cause: every session is extra traffic on the link that carries the music.
-constexpr ULONGLONG kMinGapMs = 10 * 1000;
+// Often enough that plugging in the charger shows up soon, but not at every poll: every session is extra
+// traffic on the link that carries the music.
+constexpr ULONGLONG kMinGapMs = 25 * 1000;
 constexpr ULONGLONG kBackoffMs = 5 * 60 * 1000;      // after three failures in a row
 constexpr ULONGLONG kKeepReadingMs = 3 * 60 * 1000;  // an older one may have the charging state wrong
 

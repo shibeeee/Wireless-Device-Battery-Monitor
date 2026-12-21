@@ -37,9 +37,11 @@ constexpr UINT WM_WIDGET_CLICK = WM_APP + 3;
 constexpr UINT_PTR TIMER_DEBOUNCE = 1;
 constexpr UINT_PTR TIMER_WIDGET = 2;
 constexpr UINT_PTR TIMER_ALERT_ICON = 3;
-// "Check battery every" choices in seconds; 60 is the default. A poll resets an awake device's sleep timer,
-// so a device only sleeps if its timer is shorter than the interval.
-constexpr DWORD POLL_SECONDS[] = { 30, 60, 120, 300, 600, 900, 1800, 3600 };
+// "Check battery every" choices in seconds; 15 is the default. A poll resets an awake device's sleep timer,
+// so while nobody uses the PC the worker slows down to IDLE_POLL_MS to let devices sleep.
+constexpr DWORD POLL_SECONDS[] = { 15, 30, 60, 120, 300, 600, 900, 1800, 3600 };
+constexpr DWORD IDLE_AFTER_MS = 2 * 60 * 1000;
+constexpr DWORD IDLE_POLL_MS = 5 * 60 * 1000;
 constexpr int LOW_BATTERY = 15;
 constexpr UINT PLACEHOLDER_ID = 1;
 constexpr UINT ALERT_ICON_ID = 2;
@@ -47,7 +49,7 @@ constexpr UINT ALERT_ICON_ID = 2;
 enum MenuId : UINT {
     ID_REFRESH = 100, ID_AUTOSTART, ID_HIDE_LAST_KNOWN, ID_WIDGET_BACKGROUND, ID_EXIT, ID_MODE_WIDGET, ID_MODE_TRAY, ID_SUPPORT, ID_REPORT,
     ID_BRAND_COLORS, ID_STACKED, ID_SHOW_DISCONNECTED, ID_RECORD_HISTORY,
-    ID_POLL_FIRST = 500,  // "Check battery every": ID_POLL_FIRST + 0..7
+    ID_POLL_FIRST = 500,  // "Check battery every": ID_POLL_FIRST + 0..8
     ID_UPDATE = 200, ID_AUTO_UPDATE,
     ID_LANG_AUTO = 400, ID_LANG_ADD, ID_LANG_FIRST,  // "Language": ID_LANG_FIRST + 0..63
     ID_MONITOR_ALL = 300, ID_MONITOR_MAIN, ID_MONITOR_FIRST,  // "Show the widget on": ID_MONITOR_FIRST + 0..31
@@ -78,7 +80,7 @@ std::wstring g_widgetMonitor = L"all";  // which taskbars show the widget: "all"
 bool g_widgetBackground = false;  // draw a plate behind the taskbar text (transparent taskbar themes)
 bool g_stacked = false;      // icon above the percentage (menu option)
 bool g_brandColors = false;  // off by default; known brands get their color (Razer green, Logitech blue, ...)
-std::atomic<DWORD> g_pollIntervalMs{ 60 * 1000 };  // set from the menu, read by the worker thread
+std::atomic<DWORD> g_pollIntervalMs{ 15 * 1000 };  // set from the menu, read by the worker thread
 
 struct TrayEntry {
     UINT uid = 0;
@@ -292,13 +294,14 @@ bool LoadStacked() { return LoadBoolSetting(L"StackedLayout", false); }
 void SaveStacked(bool on) { SaveBoolSetting(L"StackedLayout", on); }
 bool LoadBrandColors() { return LoadBoolSetting(L"BrandColors", false); }
 void SaveBrandColors(bool on) { SaveBoolSetting(L"BrandColors", on); }
+// Not the official app's "PollIntervalSeconds", so a slow interval saved there does not carry over.
 DWORD LoadPollSeconds() {
-    DWORD v = 60, sz = sizeof(v);
-    RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"PollIntervalSeconds", RRF_RT_REG_DWORD, nullptr, &v, &sz);
-    return std::clamp<DWORD>(v, 30, 24 * 60 * 60);
+    DWORD v = 15, sz = sizeof(v);
+    RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"UpdateIntervalSeconds", RRF_RT_REG_DWORD, nullptr, &v, &sz);
+    return std::clamp<DWORD>(v, 15, 24 * 60 * 60);
 }
 void SavePollSeconds(DWORD seconds) {
-    RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"PollIntervalSeconds", REG_DWORD, &seconds, sizeof(seconds));
+    RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"UpdateIntervalSeconds", REG_DWORD, &seconds, sizeof(seconds));
 }
 
 bool AutostartEnabled() {
@@ -612,6 +615,11 @@ void UpdateWidget() {
     widget::SetItems(items, tip);
 }
 
+bool UserIdle() {
+    LASTINPUTINFO in{ sizeof(in) };
+    return GetLastInputInfo(&in) && GetTickCount() - in.dwTime >= IDLE_AFTER_MS;
+}
+
 void OnResults(std::vector<DeviceStatus>& results) {
     std::map<std::wstring, bool> seen;
     for (auto& s : results) {
@@ -640,7 +648,7 @@ void OnResults(std::vector<DeviceStatus>& results) {
         // (at least two poll intervals).
         bool inGrace = !seen.count(it->first) && e.st.graceSec > 0 && e.st.connected &&
                        GetTickCount64() - e.lastSeen <
-                           std::max<ULONGLONG>((ULONGLONG)e.st.graceSec * 1000, 2ULL * g_pollIntervalMs);
+                           std::max<ULONGLONG>((ULONGLONG)e.st.graceSec * 1000, 2ULL * std::max<DWORD>(g_pollIntervalMs, UserIdle() ? IDLE_POLL_MS : 0));
         if (inGrace) {
             e.st.percent = -1;
             e.st.asleep = true;
@@ -1051,7 +1059,12 @@ DWORD WINAPI Worker(LPVOID) {
         if (!PostMessageW(g_hwnd, WM_RESULTS, 0, (LPARAM)v)) delete v;
         DWORD delay = g_pollIntervalMs;
         if (startupPoll < ARRAYSIZE(startupPollDelays)) delay = startupPollDelays[startupPoll++];
-        if (WaitForMultipleObjects(2, events, FALSE, delay) == WAIT_OBJECT_0) return 0;
+        const ULONGLONG polledAt = GetTickCount64();
+        DWORD woke = WaitForMultipleObjects(2, events, FALSE, delay);
+        // Checked every few seconds, so the levels are fresh again right after the user comes back.
+        while (woke == WAIT_TIMEOUT && UserIdle() && GetTickCount64() - polledAt < IDLE_POLL_MS)
+            woke = WaitForMultipleObjects(2, events, FALSE, 3000);
+        if (woke == WAIT_OBJECT_0) return 0;
     }
 }
 
