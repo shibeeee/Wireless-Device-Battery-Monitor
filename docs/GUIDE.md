@@ -2,7 +2,7 @@
 
 The full reference, mostly written by the [original project](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). For a quick start, see the [front page](../README.md).
 
-> **In this fork:** releases are a portable `BatteryHub.exe` with no installer, no automatic updates and no bundled HeadsetControl. The sections about those describe the original project's releases.
+> **In this fork:** each release is a portable `BatteryHub.exe` with no installer, no automatic updates and no bundled HeadsetControl. The sections about those describe the original project's releases.
 
 **Contents:** [Display](#display) · [Alerts](#smart-battery-alerts-experimental) · [Battery history](#battery-history--insights) · [Supported devices](#supported-devices) · [Command line](#command-line) · [Build](#build) · [Linux](#linux-experimental) · [Limitations](#limitations) · [Translations](#translations) · [Credits](#credits)
 

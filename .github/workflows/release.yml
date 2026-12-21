@@ -1,0 +1,61 @@
+name: Release
+
+# Publishes a new version whenever a change to the app lands on main: v1.0.0, v1.0.1, v1.0.2, ...
+# For a bigger step, publish a release such as v1.1.0 by hand; the next one counts on from it.
+on:
+  push:
+    branches: [main]
+    paths: [src/**, res/**, lang/**, Makefile, scripts/generate-version.ps1, .github/workflows/release.yml]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc make
+
+      - name: Pick the next version
+        shell: bash
+        run: |
+          last=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | sed -n 1p)
+          if [ -n "$last" ]; then
+            IFS=. read -r major minor patch <<< "${last#v}"
+            version="$major.$minor.$((patch + 1))"
+            git log --no-merges --format='- %s' "$last..HEAD" > notes.md
+          else
+            version=1.0.0
+            echo 'First release.' > notes.md
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # The "dev" channel keeps the original project's updater from replacing this fork's app.
+      - name: Build and test
+        shell: msys2 {0}
+        run: |
+          make VERSION="$VERSION" CHANNEL=dev
+          make test VERSION="$VERSION" CHANNEL=dev
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir out
+          cp BatteryHub.exe out/
+          cp LICENSE out/LICENSE.txt
+          (cd out && 7z a -tzip BatteryHub.zip BatteryHub.exe LICENSE.txt && sha256sum BatteryHub.exe BatteryHub.zip > SHA256SUMS.txt)
+          gh release create "v$VERSION" out/BatteryHub.exe out/BatteryHub.zip out/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BatteryHub $VERSION" --notes-file notes.md

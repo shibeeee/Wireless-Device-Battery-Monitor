@@ -1,9 +1,7 @@
 name: build
 
+# In this fork, release.yml builds and publishes main; this one only checks pull requests.
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
   pull_request:
 
 # Read-only by default: builds of pull requests cannot change the repository or releases.
