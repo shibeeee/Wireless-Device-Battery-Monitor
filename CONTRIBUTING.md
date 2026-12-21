@@ -44,7 +44,7 @@ Please open an issue with:
 
 4. Declare the function in `src/drivers/drivers.h`, call it from `PollAllDevices()` in
    `src/devices.cpp` (before the generic fallbacks). `build.bat` and the Makefile pick up new files automatically.
-5. Update the device table in `README.md`.
+5. Update the device table in `docs/GUIDE.md`.
 
 ### Rules for drivers
 
