@@ -8,6 +8,8 @@
 // Reference: github.com/openrazer/openrazer (protocol documentation in its driver sources).
 #include "drivers.h"
 
+#include <algorithm>
+
 namespace {
 
 BYTE KeyboardBatteryTid(USHORT pid) {
@@ -20,6 +22,16 @@ BYTE KeyboardBatteryTid(USHORT pid) {
         case 0x025A: return 0x3F;  // BlackWidow V3 Pro wired
         default: return 0;
     }
+}
+
+// How long to wait before reading the reply. Asking again restarts the request, so reading too early
+// can fail every time.
+DWORD ReplyWaitMs(USHORT pid, int attempt) {
+    // Viper V3 Pro / SE dongles fetch the answer from the mouse; OpenRazer waits 59.9 ms for them.
+    if (pid == 0x00C1 || pid == 0x00DF) return 60;
+    // Wireless keyboards need about 5 ms (OpenRazer); a long wait lets Synapse replace the reply.
+    if (KeyboardBatteryTid(pid)) return 5;
+    return attempt == 0 ? 15 : 40;
 }
 
 enum class Rz { Ok, Offline, Unsupported, NoReply };
@@ -39,8 +51,7 @@ Rz Command(HidDev& d, BYTE tid, BYTE cls, BYTE id, BYTE size, std::vector<BYTE>&
     Rz res = Rz::NoReply;
     for (int attempt = 0; attempt < 8; attempt++) {
         if (send && !d.SetFeature(rep)) return Rz::NoReply;
-        // Wireless keyboards need about 5 ms (OpenRazer); a long wait lets Synapse replace the reply.
-        Sleep(KeyboardBatteryTid(d.coll().pid) ? 5 : (attempt == 0 ? 15 : 40));
+        Sleep(ReplyWaitMs(d.coll().pid, attempt));
         send = true;
         res = Rz::NoReply;
         if (!d.GetFeature(0, resp) || resp.size() < 91) continue;
@@ -114,7 +125,8 @@ DeviceKind Kind(const std::vector<HidColl>& colls, USHORT vid, USHORT pid) {
 }  // namespace
 
 void PollRazer(PollContext& ctx) {
-    std::vector<std::wstring> seenNames;
+    static std::set<std::wstring> answered;  // mice that gave a level since the app started
+    const size_t firstRazer = ctx.out.size();
     for (auto [vid, pid] : ctx.Products(0x1532)) {
         for (const HidColl* c : ctx.Find(vid, pid, [](const HidColl& c) { return c.featLen() == 91; })) {
             HidDev d;
@@ -125,6 +137,7 @@ void PollRazer(PollContext& ctx) {
             bool sawOffline = false;
             BYTE keyboardTid = KeyboardBatteryTid(pid);
             std::vector<BYTE> tids = keyboardTid ? std::vector<BYTE>{ keyboardTid } :
+                                     pid == 0x00C0 || pid == 0x00C1 ? std::vector<BYTE>{ 0x1F } :  // Viper V3 Pro (OpenRazer)
                                                   std::vector<BYTE>{ 0x1F, 0x3F, 0xFF, 0x08, 0x9F };
             for (BYTE t : tids) {
                 Rz r = Command(d, t, 0x07, 0x80, 0x02, args);
@@ -135,31 +148,60 @@ void PollRazer(PollContext& ctx) {
             if (res != Rz::Ok && res != Rz::Offline) continue;
 
             DeviceStatus s;
-            s.key = L"razer:" + Hex4(pid);
+            // The Viper V3 Pro has another product id on its cable (00C0) than on its dongle (00C1): one key,
+            // so it stays the same entry when the cable is plugged in or out.
+            s.key = L"razer:" + Hex4(pid == 0x00C0 ? 0x00C1 : pid);
             s.name = CleanName(HidProduct(*c));
             s.kind = Kind(ctx.colls, vid, pid);
             if (s.kind == DeviceKind::Other) s.kind = GuessKind(s.name);
             s.via = L"Razer receiver";
             s.graceSec = 120;  // retain the last reading briefly when Synapse prevents a valid reply
             if (res == Rz::Offline) {
-                s.connected = false;
+                // The dongle cannot tell a sleeping mouse from one that is switched off. Keep a mouse that
+                // answered before, dimmed with its last level, instead of dropping it every time it sleeps.
+                s.asleep = s.kind == DeviceKind::Mouse && answered.count(s.key) != 0;
+                s.connected = s.asleep;
             } else {
+                answered.insert(s.key);
                 s.percent = Clamp100((args[1] * 100 + 127) / 255);
                 std::vector<BYTE> ch;
                 if (Command(d, tid, 0x07, 0x84, 0x02, ch) == Rz::Ok) s.charging = ch[1] == 1;
             }
             // A wireless mouse plugged in for charging shows up twice (cable + dongle); keep one.
-            bool dup = false;
-            for (auto& n : seenNames) dup |= n == s.name;
-            if (!dup) {
-                seenNames.push_back(s.name);
+            auto twin = std::find_if(ctx.out.begin() + firstRazer, ctx.out.end(),
+                                     [&](const DeviceStatus& o) { return o.key == s.key || o.name == s.name; });
+            if (twin == ctx.out.end()) {
                 ctx.Add(s, vid, pid);
             } else {
                 ctx.Claim(vid, pid);
-                for (auto& o : ctx.out)
-                    if (o.name == s.name && s.charging) o.charging = true;
+                bool charging = twin->charging || s.charging;
+                if (s.percent >= 0 && twin->percent < 0) {  // a live reading wins over an asleep one
+                    s.vid = vid;
+                    *twin = s;
+                }
+                twin->charging = charging;
             }
             break;
         }
     }
+}
+
+std::wstring DumpRazerBattery() {
+    std::wstring out;
+    for (const HidColl& c : EnumHid()) {
+        if (c.vid != 0x1532 || c.featLen() != 91) continue;
+        HidDev d;
+        out += L"  " + Hex4(c.pid) + L"  " + HidProduct(c) + L"  ";
+        if (!d.OpenFeatureOnly(c)) { out += L"cannot be opened\n"; continue; }
+        BYTE tid = KeyboardBatteryTid(c.pid) ? KeyboardBatteryTid(c.pid) : 0x1F;
+        for (BYTE id : { (BYTE)0x80, (BYTE)0x84 }) {
+            std::vector<BYTE> args;
+            Rz r = Command(d, tid, 0x07, id, 0x02, args);
+            out += id == 0x80 ? L"level " : L", charging ";
+            out += r == Rz::Ok ? std::to_wstring(args[1]) + (id == 0x80 ? L" of 255" : L"")
+                 : r == Rz::Offline ? L"asleep or off" : r == Rz::Unsupported ? L"not supported" : L"no answer";
+        }
+        out += L"\n";
+    }
+    return out.empty() ? out : L"\nRazer battery replies:\n" + out;
 }

@@ -144,26 +144,29 @@ inline bool ParseBattery(const Frame& f, Battery& out) {
 
 // The whole read-only conversation, independent of sockets and clocks so it can be tested:
 //   1. Begin(): the protocol info query (seq 0), as the official app does first.
-//   2. Once the headphones answer it, Poll() hands out the plain battery query; if that stays
-//      unanswered for kRetryMs, the "with threshold" variant used by newer firmware.
+//   2. Once the headphones answer it, or after kInfoWaitMs without an answer, Poll() hands out the
+//      plain battery query; while that stays unanswered, every kRetryMs the other variant ("with
+//      threshold", used by newer firmware), then the plain one again.
 //   3. Receive() takes whatever bytes arrived and returns the ACKs to send back.
 // The sequence number alternates 0, 1, 0 ... with every command we send (each ACK the headphones
 // send back carries exactly that next number).
 class Session {
 public:
+    static constexpr std::uint64_t kInfoWaitMs = 1000;
     static constexpr std::uint64_t kRetryMs = 600;
 
-    std::vector<std::uint8_t> Begin() {
+    std::vector<std::uint8_t> Begin(std::uint64_t nowMs) {
+        beganAt_ = nowMs;
         seq_ = 0;
         return ProtocolInfoQuery(seq_);
     }
 
     std::vector<std::uint8_t> Poll(std::uint64_t nowMs) {
         static constexpr std::uint8_t kTypes[] = { kBattery, kBatteryWithThreshold };
-        if (done_ || !ready_ || sent_ >= 2 || (sent_ > 0 && nowMs - sentAt_ < kRetryMs)) return {};
+        if (done_ || (!ready_ && nowMs - beganAt_ < kInfoWaitMs) || (sent_ > 0 && nowMs - sentAt_ < kRetryMs)) return {};
         seq_ = (std::uint8_t)(1 - seq_);
         sentAt_ = nowMs;
-        return BatteryQuery(seq_, kTypes[sent_++]);
+        return BatteryQuery(seq_, kTypes[sent_++ % 2]);
     }
 
     std::vector<std::uint8_t> Receive(const std::uint8_t* data, std::size_t size) {
@@ -184,11 +187,12 @@ public:
 
     bool Done() const { return done_; }
     const Battery& Result() const { return battery_; }
+    bool GotInfo() const { return ready_; }
 
 private:
     std::vector<std::uint8_t> buf_;
     Battery battery_;
-    std::uint64_t sentAt_ = 0;
+    std::uint64_t beganAt_ = 0, sentAt_ = 0;
     int sent_ = 0;
     std::uint8_t seq_ = 0;
     bool ready_ = false;

@@ -13,6 +13,8 @@ using namespace SonyHeadphones;
 struct FakeHeadphones {
     bool thresholdOnly = false;
     bool ignorePlain = false;     // drops the plain battery query entirely: no ACK, no reply
+    bool ignoreInfo = false;      // drops the protocol info query
+    int dropBatteryQueries = 0;   // drops this many battery queries first
     bool replyBeforeAck = false;  // some links deliver the reply ahead of the ACK
     bool table2Noise = false;     // a table-2 notification arrives before the protocol info reply
     int level = 64;
@@ -32,6 +34,8 @@ struct FakeHeadphones {
             if (f.type == kTypeAck) { acksReceived++; continue; }
             commandSeqs.push_back(f.seq);
             if (ignorePlain && f.payload.size() == 2 && f.payload[0] == kPowerGetStatus && f.payload[1] == kBattery) continue;
+            if (ignoreInfo && f.payload.size() == 2 && f.payload[0] == kProtocolInfoGet) continue;
+            if (f.payload[0] == kPowerGetStatus && dropBatteryQueries > 0) { dropBatteryQueries--; continue; }
             Bytes ack = Ack(f.seq), reply;
             const Bytes& p = f.payload;
             if (p.size() == 2 && p[0] == kProtocolInfoGet) {
@@ -54,7 +58,7 @@ struct FakeHeadphones {
 // Returns false if it did not finish within `budgetMs` of simulated time.
 static bool Converse(FakeHeadphones& hp, Battery& result, std::size_t chunk = 512, std::uint64_t budgetMs = 1500) {
     Session session;
-    Bytes toHp = session.Begin();
+    Bytes toHp = session.Begin(0);
     for (std::uint64_t now = 0; now < budgetMs && !session.Done(); now += 50) {
         Bytes q = session.Poll(now);
         toHp.insert(toHp.end(), q.begin(), q.end());
@@ -192,10 +196,30 @@ int main() {
         assert(Alternates(hp.commandSeqs));
         assert(hp.acksReceived == 3);  // the notification is ACKed too
     }
-    {   // Headphones that never answer: no battery query is sent and nothing is reported.
+    {   // The protocol info query is never answered: the battery is asked for anyway after a wait.
+        FakeHeadphones hp;
+        hp.ignoreInfo = true;
+        hp.level = 77;
+        Battery r;
+        assert(!Converse(hp, r, 512, Session::kInfoWaitMs - 50));
+        hp = {};
+        hp.ignoreInfo = true;
+        hp.level = 77;
+        assert(Converse(hp, r));
+        assert(r.level == 77 && Alternates(hp.commandSeqs));
+    }
+    {   // Both battery queries are lost once: they are repeated instead of giving up.
+        FakeHeadphones hp;
+        hp.dropBatteryQueries = 2;
+        hp.level = 41;
+        Battery r;
+        assert(Converse(hp, r, 512, 4000));
+        assert(r.level == 41 && hp.commandSeqs.size() == 4 && Alternates(hp.commandSeqs));
+    }
+    {   // Headphones that never answer anything: nothing is reported.
         Session session;
-        session.Begin();
-        assert(session.Poll(0).empty() && session.Poll(5000).empty() && !session.Done());
+        session.Begin(0);
+        assert(session.Poll(0).empty() && !session.Poll(5000).empty() && !session.Done());
     }
 
     // A bad checksum or a wrong length is dropped.

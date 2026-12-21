@@ -94,6 +94,8 @@ test: test-update-core test-update-win test-update-signature
 	./build/hyperx_haste_driver_test.exe
 	$(CXX) $(CXXFLAGS) tests/hyperx_cloud_flight_s_driver_test.cpp src/drivers/hyperx.cpp -o build/hyperx_cloud_flight_s_driver_test.exe
 	./build/hyperx_cloud_flight_s_driver_test.exe
+	$(CXX) $(CXXFLAGS) tests/razer_viper_v3_pro_test.cpp src/drivers/razer.cpp -o build/razer_viper_v3_pro_test.exe
+	./build/razer_viper_v3_pro_test.exe
 	$(CXX) $(CXXFLAGS) tests/aula_sc580_test.cpp src/drivers/aula.cpp -o build/aula_sc580_test.exe
 	./build/aula_sc580_test.exe
 	$(CXX) $(CXXFLAGS) tests/hyperx_stinger_driver_test.cpp src/drivers/hyperx.cpp -o build/hyperx_stinger_driver_test.exe
