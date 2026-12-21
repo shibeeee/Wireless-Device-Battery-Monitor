@@ -1,118 +1,88 @@
-// Sony WH-1000XM6 headphones over Bluetooth.
-// Windows does not always show a battery level for them, so they are asked directly over Sony's
-// RFCOMM service {956c7b26-d49a-4ba8-b03f-b17d393cb6e2} (the one the Sound Connect app uses),
-// with read-only "MDR" commands: the protocol info query the app always sends first, then the
-// battery query (frame format in sony_headphones_protocol.h).
-// Tried are paired, connected devices named "WH-1000XM6" and, as headphones can be renamed, any
-// audio device carrying Sony's vendor id. If another app on this PC holds the channel, the read fails.
-// Each read runs on its own thread: a slow Bluetooth link must not hold up the other devices.
+// Sony Bluetooth headphones and earbuds (WH-1000XM3 / XM4 / XM5, WF-1000XM3 / XM4 / XM5, WH-CH720N,
+// LinkBuds, ULT Wear, ...). Windows shows no battery level for most of them, so they are asked over
+// the RFCOMM service the Sony Headphones Connect app uses, with read-only requests (protocol info and
+// battery level; frame format in sony_headphones_protocol.h).
+//   service {96cc203e-5068-46ad-b32d-e316f5e069ba}  (most models)
+//   service {956c7b26-d49a-4ba8-b03f-b17d393cb6e2}  (newer firmware / models)
+// Service UUIDs from Gadgetbridge (SonyHeadphonesCoordinator / SonyHeadphonesIoThread).
+// Only paired devices that Windows reports as connected and whose Bluetooth profile nodes carry
+// Sony's vendor id (BTHENUM ..._VID&0002054C_...) are tried. If the phone app holds the channel on
+// the same headphones, they are skipped.
 #include <winsock2.h>
 #include <ws2bth.h>
 
 #include "drivers.h"
+#include "bt_session_gate.h"
 #include "sony_headphones_protocol.h"
 
 #include <setupapi.h>
 #include <initguid.h>
 #include <devpkey.h>
 
-#include <algorithm>
-#include <chrono>
-#include <condition_variable>
 #include <cwchar>
 #include <cwctype>
-#include <map>
-#include <memory>
-#include <mutex>
 #include <set>
-#include <thread>
 
 namespace {
 
+// {96cc203e-5068-46ad-b32d-e316f5e069ba}
+const GUID kMdrV1 = { 0x96cc203e, 0x5068, 0x46ad, { 0xb3, 0x2d, 0xe3, 0x16, 0xf5, 0xe0, 0x69, 0xba } };
 // {956c7b26-d49a-4ba8-b03f-b17d393cb6e2}
-const GUID kSonyMdr = { 0x956c7b26, 0xd49a, 0x4ba8, { 0xb0, 0x3f, 0xb1, 0x7d, 0x39, 0x3c, 0xb6, 0xe2 } };
+const GUID kMdrV2 = { 0x956c7b26, 0xd49a, 0x4ba8, { 0xb0, 0x3f, 0xb1, 0x7d, 0x39, 0x3c, 0xb6, 0xe2 } };
 
 const DEVPROPKEY kIsConnected = { { 0x83DA6326, 0x97A6, 0x4088, { 0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29 } }, 15 };
 
-struct Headphones {
-    std::wstring name;
-    std::wstring container;
-    ULONGLONG addr = 0;
-    bool classic = false;  // connected over Bluetooth Classic
-    bool le = false;       // connected over Bluetooth LE (Windows' "LE Audio")
-};
+struct Headphones { std::wstring name; std::wstring addrText; ULONGLONG addr; };
 
-std::wstring Upper(std::wstring s) {
-    for (auto& ch : s) ch = towupper(ch);
-    return s;
+std::wstring Upper(const wchar_t* s) {
+    std::wstring r(s);
+    for (auto& ch : r) ch = towupper(ch);
+    return r;
 }
 
-bool Connected(HDEVINFO di, SP_DEVINFO_DATA& dd) {
-    DEVPROPTYPE t;
-    DEVPROP_BOOLEAN conn = DEVPROP_FALSE;
-    return SetupDiGetDevicePropertyW(di, &dd, &kIsConnected, &t, (PBYTE)&conn, sizeof(conn), nullptr, 0) &&
-           t == DEVPROP_TYPE_BOOLEAN && conn != DEVPROP_FALSE;
-}
-
-// The container id groups the Classic and LE nodes of one device; the Bluetooth fallback uses it as key.
-std::wstring Container(HDEVINFO di, SP_DEVINFO_DATA& dd, const wchar_t* inst) {
-    DEVPROPTYPE t;
-    GUID container{};
-    wchar_t g[64];
-    if (SetupDiGetDevicePropertyW(di, &dd, &DEVPKEY_Device_ContainerId, &t, (PBYTE)&container, sizeof(container), nullptr, 0) &&
-        StringFromGUID2(container, g, 64))
-        return g;
-    return inst;
-}
-
-// Every paired pair of headphones this driver knows, connected or not.
-std::vector<Headphones> FindHeadphones() {
-    std::vector<Headphones> found;
-    std::set<std::wstring> sonyAudio;     // addresses with an audio sink node carrying Sony's vendor id
-    std::set<std::wstring> leContainers;  // containers connected over LE
-    std::vector<std::wstring> hexes;      // address text of each entry in `found`
-    HDEVINFO di = SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
-    if (di == INVALID_HANDLE_VALUE) return found;
+std::vector<Headphones> FindConnectedSony() {
+    std::vector<Headphones> out;
+    HDEVINFO di = SetupDiGetClassDevsW(nullptr, L"BTHENUM", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (di == INVALID_HANDLE_VALUE) return out;
+    // Profile nodes look like BTHENUM\{uuid}_VID&0002054C_PID&0D58\...&88C9E8390284_C00000000:
+    // collect the addresses of every node with Sony's Bluetooth SIG vendor id (0x054C, source 2).
+    std::set<std::wstring> sony;
     SP_DEVINFO_DATA dd{ sizeof(dd) };
+    wchar_t inst[512];
     for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
-        wchar_t inst[512];
         if (!SetupDiGetDeviceInstanceIdW(di, &dd, inst, 512, nullptr)) continue;
         std::wstring id = Upper(inst);
-        if (id.rfind(L"BTHLE\\DEV_", 0) == 0) {
-            if (Connected(di, dd)) leContainers.insert(Container(di, dd, inst));
+        // Vendor id source 2 (USB) on most models, 1 (Bluetooth SIG) on others such as the WF-C510.
+        if (id.find(L"_VID&0002054C_") == std::wstring::npos && id.find(L"_VID&0001054C_") == std::wstring::npos)
             continue;
-        }
-        // Audio sink profile: BTHENUM\{0000110B-...}_VID&0002054C_PID&....\...&<address>_C00000000.
-        // The vendor id comes from the USB list (0002) or the Bluetooth SIG list (0001).
-        if (id.rfind(L"BTHENUM\\{0000110B-", 0) == 0) {
-            size_t tail = id.rfind(L"_C00000000");
-            if ((id.find(L"_VID&0002054C_") != std::wstring::npos || id.find(L"_VID&0001054C_") != std::wstring::npos) &&
-                tail != std::wstring::npos && tail >= 12)
-                sonyAudio.insert(id.substr(tail - 12, 12));
-            continue;
-        }
+        size_t tail = id.rfind(L"_C00000000");
+        if (tail == std::wstring::npos || tail < 12) continue;
+        sony.insert(id.substr(tail - 12, 12));
+    }
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(di, i, &dd); i++) {
+        if (!SetupDiGetDeviceInstanceIdW(di, &dd, inst, 512, nullptr)) continue;
         // The device node itself: BTHENUM\DEV_<12 hex digits address>\...
-        if (id.rfind(L"BTHENUM\\DEV_", 0) != 0) continue;
-        std::wstring hex = id.substr(12, 12);
+        if (_wcsnicmp(inst, L"BTHENUM\\DEV_", 12) != 0) continue;
+        std::wstring hex = Upper(std::wstring(inst + 12, wcsnlen(inst + 12, 12)).c_str());
+        if (hex.size() != 12 || !sony.count(hex)) continue;
         wchar_t* end = nullptr;
         ULONGLONG addr = wcstoull(hex.c_str(), &end, 16);
-        if (hex.size() != 12 || !addr || *end) continue;
+        if (!addr || *end) continue;
+
         DEVPROPTYPE t;
+        DEVPROP_BOOLEAN conn = DEVPROP_FALSE;
+        if (!SetupDiGetDevicePropertyW(di, &dd, &kIsConnected, &t, (PBYTE)&conn, sizeof(conn), nullptr, 0) ||
+            t != DEVPROP_TYPE_BOOLEAN || conn == DEVPROP_FALSE)
+            continue;  // never page a device that is not connected (it would only time out)
         wchar_t name[256] = {};
         if (!SetupDiGetDevicePropertyW(di, &dd, &DEVPKEY_Device_FriendlyName, &t, (PBYTE)name, sizeof(name) - sizeof(wchar_t),
                                        nullptr, 0) ||
             t != DEVPROP_TYPE_STRING)
             continue;
-        found.push_back({ name, Container(di, dd, inst), addr, Connected(di, dd), false });
-        hexes.push_back(hex);
+        if (Upper(name).find(L"WH-1000XM6") != std::wstring::npos) continue;  // sony_xm6.cpp reads these
+        out.push_back({ name, hex, addr });
     }
     SetupDiDestroyDeviceInfoList(di);
-    std::vector<Headphones> out;
-    for (size_t i = 0; i < found.size(); i++) {
-        if (Upper(found[i].name).find(L"WH-1000XM6") == std::wstring::npos && !sonyAudio.count(hexes[i])) continue;
-        found[i].le = leContainers.count(found[i].container) != 0;
-        out.push_back(found[i]);
-    }
     return out;
 }
 
@@ -137,151 +107,171 @@ bool WaitSocket(SOCKET s, bool forWrite, int timeoutMs) {
 }
 
 bool SendAll(SOCKET s, const std::vector<std::uint8_t>& data) {
-    return send(s, (const char*)data.data(), (int)data.size(), 0) == (int)data.size();
-}
-
-// Runs the read-only conversation in SonyHeadphones::Session over Sony's RFCOMM channel.
-// `why` gets the step that failed, for `--dump`.
-bool ReadBattery(ULONGLONG addr, SonyHeadphones::Battery& battery, std::wstring& why) {
-    SOCKET s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
-    if (s == INVALID_SOCKET) {
-        why = L"no Bluetooth socket, error " + std::to_wstring(WSAGetLastError());
-        return false;
+    size_t off = 0;
+    while (off < data.size()) {
+        if (!WaitSocket(s, true, 1000)) return false;
+        int n = send(s, (const char*)data.data() + off, (int)(data.size() - off), 0);
+        if (n <= 0) return false;
+        off += (size_t)n;
     }
-    u_long nonBlocking = 1;
-    ioctlsocket(s, FIONBIO, &nonBlocking);
-    // As SonyHeadphonesClient does, which is known to work with the WH-1000XM6.
-    ULONG on = TRUE;
-    setsockopt(s, SOL_RFCOMM, SO_BTH_AUTHENTICATE, (const char*)&on, sizeof(on));
-    setsockopt(s, SOL_RFCOMM, SO_BTH_ENCRYPT, (const char*)&on, sizeof(on));
-    SOCKADDR_BTH sa{};
-    sa.addressFamily = AF_BTH;
-    sa.btAddr = addr;
-    sa.serviceClassId = kSonyMdr;  // Windows looks the RFCOMM channel up over SDP
-    sa.port = 0;
-    int err = connect(s, (sockaddr*)&sa, sizeof(sa)) == 0 ? 0 : WSAGetLastError();
-    if (err == WSAEWOULDBLOCK) {
-        err = 0;
-        if (!WaitSocket(s, true, 8000)) {
-            int len = sizeof(err);
-            getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &len);
-            if (!err) err = WSAETIMEDOUT;
-        }
-    }
-    SonyHeadphones::Session session;
-    if (err) {
-        why = L"could not connect to Sony's service, error " + std::to_wstring(err);
-    } else if (SendAll(s, session.Begin(GetTickCount64()))) {
-        why = L"connected, but the headphones sent nothing";
-        const ULONGLONG deadline = GetTickCount64() + 5000;  // one limit for the whole exchange
-        while (!session.Done()) {
-            ULONGLONG now = GetTickCount64();
-            if (now >= deadline) break;
-            std::vector<std::uint8_t> query = session.Poll(now);
-            if (!query.empty() && !SendAll(s, query)) break;
-            if (!WaitSocket(s, false, (int)std::min<ULONGLONG>(deadline - now, 100))) continue;
-            char chunk[512];
-            int n = recv(s, chunk, sizeof(chunk), 0);
-            if (n <= 0) {
-                why = L"the headphones closed the connection";  // or another app took it
-                break;
-            }
-            std::vector<std::uint8_t> acks = session.Receive((const std::uint8_t*)chunk, (size_t)n);
-            why = session.GotInfo() ? L"the headphones answered, but not with a battery level"
-                                    : L"the headphones sent data, but no answer to the first question";
-            if (!acks.empty() && !SendAll(s, acks)) break;
-        }
-    } else {
-        why = L"connected, but sending failed";
-    }
-    closesocket(s);
-    if (!session.Done()) return false;
-    battery = session.Result();
     return true;
 }
 
-// The last reading of one pair of headphones, shared with the thread that reads it.
-struct Reader {
-    std::mutex mutex;
-    std::condition_variable finished;
-    bool busy = false;
-    bool have = false;
-    int failures = 0;
-    ULONGLONG readAt = 0, nextAt = 0;
-    SonyHeadphones::Battery battery;
+class Session {
+public:
+    explicit Session(SOCKET s) : s_(s), deadline_(GetTickCount64() + 4000) {}
+
+    // Sends a command and waits for the reply whose first byte is `replyId` (or the time limit).
+    // When `matchSubType` is true and `payload` has a sub-type byte at [1], requires `reply[1] == payload[1]`.
+    bool Ask(const std::vector<std::uint8_t>& payload, std::uint8_t replyId, int timeoutMs, SonyMdr::Message& reply,
+             bool matchSubType = false) {
+        if (!SendAll(s_, SonyMdr::Encode(SonyMdr::kTypeCommand, seq_, payload))) return false;
+        ULONGLONG until = GetTickCount64() + (ULONGLONG)timeoutMs;
+        if (until > deadline_) until = deadline_;
+        SonyMdr::Message m;
+        while (Next(m, until)) {
+            if (m.type == SonyMdr::kTypeAck) {
+                seq_ = m.seq;  // the next command uses the sequence number the headphones expect
+                continue;
+            }
+            if (m.type != SonyMdr::kTypeCommand) continue;
+            SendAll(s_, SonyMdr::Encode(SonyMdr::kTypeAck, (std::uint8_t)(1 - m.seq), {}));
+            if (!m.payload.empty() && m.payload[0] == replyId &&
+                (!matchSubType || payload.size() < 2 || (m.payload.size() >= 2 && m.payload[1] == payload[1]))) {
+                reply = m;
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    bool Next(SonyMdr::Message& m, ULONGLONG until) {
+        for (;;) {
+            if (SonyMdr::TakeMessage(buf_, m)) return true;
+            ULONGLONG now = GetTickCount64();
+            if (now >= until || buf_.size() > 8192 || !WaitSocket(s_, false, (int)(until - now))) return false;
+            char chunk[512];
+            int n = recv(s_, chunk, sizeof(chunk), 0);
+            if (n <= 0) return false;
+            buf_.insert(buf_.end(), chunk, chunk + n);
+        }
+    }
+
+    SOCKET s_;
+    ULONGLONG deadline_;
+    std::uint8_t seq_ = 0;
+    std::vector<std::uint8_t> buf_;
 };
 
-// Often enough that plugging in the charger shows up soon, but not at every poll: every session is extra
-// traffic on the link that carries the music.
-constexpr ULONGLONG kMinGapMs = 25 * 1000;
-constexpr ULONGLONG kBackoffMs = 5 * 60 * 1000;      // after three failures in a row
-constexpr ULONGLONG kKeepReadingMs = 3 * 60 * 1000;  // an older one may have the charging state wrong
-
-void Read(std::shared_ptr<Reader> r, ULONGLONG addr) {
-    SonyHeadphones::Battery b;
-    std::wstring why;
-    bool ok = ReadBattery(addr, b, why);
-    std::lock_guard<std::mutex> lock(r->mutex);
-    ULONGLONG now = GetTickCount64();
-    if (ok) {
-        r->battery = b;
-        r->have = true;
-        r->readAt = now;
+bool ReadBattery(ULONGLONG addr, const GUID& service, bool preferSingle, SonyMdr::Battery& b) {
+    SOCKET s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
+    if (s == INVALID_SOCKET) return false;
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+    SOCKADDR_BTH sa{};
+    sa.addressFamily = AF_BTH;
+    sa.btAddr = addr;
+    sa.serviceClassId = service;  // Windows looks the RFCOMM channel up over SDP
+    sa.port = 0;
+    bool ok = false;
+    if (connect(s, (sockaddr*)&sa, sizeof(sa)) == 0 || (WSAGetLastError() == WSAEWOULDBLOCK && WaitSocket(s, true, 4000))) {
+        Session ses(s);
+        SonyMdr::Message m;
+        // Protocol info: a 4-byte answer means protocol v1, 8 bytes means v2 (WF-C510, XM4/XM5,
+        // LinkBuds ...), which asks for the battery with 22 / 23 instead of 10 / 11.
+        bool v2 = ses.Ask({ 0x00, 0x00 }, 0x01, 1200, m) && m.payload.size() >= 8;
+        std::uint8_t req = v2 ? SonyMdr::kBatteryRequestV2 : SonyMdr::kBatteryRequestV1;
+        std::uint8_t rep = v2 ? SonyMdr::kBatteryReplyV2 : SonyMdr::kBatteryReplyV1;
+        auto single = [&](std::uint8_t type) {
+            SonyMdr::Battery tmp;
+            if (!ses.Ask({ req, type }, rep, 1200, m, true) || !SonyMdr::ParseBattery(m.payload, tmp) || tmp.dual)
+                return false;
+            b = tmp;
+            return true;
+        };
+        auto dual = [&](std::uint8_t type, std::uint8_t caseType) {
+            SonyMdr::Battery tmp;
+            if (!ses.Ask({ req, type }, rep, 1200, m, true) || !SonyMdr::ParseBattery(m.payload, tmp) || !tmp.dual)
+                return false;
+            if (caseType != 0xFF && ses.Ask({ req, caseType }, rep, 800, m, true)) SonyMdr::ParseBattery(m.payload, tmp);
+            if (tmp.level < 0) return false;
+            b = tmp;
+            return true;
+        };
+        if (v2) {
+            // Query Table-1 supported functions so single-battery over-ear headphones (e.g. WH-1000XM5)
+            // are never probed with dual-earbud requests (0x01/0x09), which can return bogus bytes.
+            SonyMdr::BatteryCaps caps;
+            if (ses.Ask({ SonyMdr::kSupportFuncRequest, 0x00 }, SonyMdr::kSupportFuncReply, 1200, m, true))
+                SonyMdr::ParseSupportFunctions(m.payload, caps);
+            if (caps.known) {
+                if (caps.hasDual) {
+                    ok = dual(caps.dualType, caps.hasCase ? caps.caseType : 0xFF);
+                } else if (caps.hasSingle) {
+                    ok = single(caps.singleType) ||
+                         (caps.singleType != SonyMdr::kBatterySingle && single(SonyMdr::kBatterySingle));
+                }
+            } else if (preferSingle) {
+                ok = single(SonyMdr::kBatterySingle) || single(SonyMdr::kBatterySingleV2) ||
+                     dual(SonyMdr::kBatteryDual, SonyMdr::kBatteryCase) ||
+                     dual(SonyMdr::kBatteryDualV2, SonyMdr::kBatteryCase);
+            } else {
+                ok = dual(SonyMdr::kBatteryDual, SonyMdr::kBatteryCase) ||
+                     dual(SonyMdr::kBatteryDualV2, SonyMdr::kBatteryCase) ||
+                     single(SonyMdr::kBatterySingle) || single(SonyMdr::kBatterySingleV2);
+            }
+        } else if (single(SonyMdr::kBatterySingle)) {
+            ok = true;
+        } else {
+            ok = dual(SonyMdr::kBatteryDual, SonyMdr::kBatteryCase);
+        }
     }
-    r->failures = ok ? 0 : r->failures + 1;
-    r->nextAt = now + (r->failures >= 3 ? kBackoffMs : kMinGapMs);
-    r->busy = false;
-    r->finished.notify_all();
+    closesocket(s);
+    return ok;
 }
+
+std::wstring Pct(int v) { return v >= 0 ? std::to_wstring(v) + L"%" : L"-"; }
 
 }  // namespace
 
 void PollSonyHeadphones(PollContext& ctx) {
-    static std::map<ULONGLONG, std::shared_ptr<Reader>> readers;
-    std::map<ULONGLONG, std::shared_ptr<Reader>> connected;  // the others are forgotten, so a reconnect reads at once
-    for (const Headphones& h : FindHeadphones()) {
-        if (!h.classic && !h.le) continue;  // never page a device that is not connected (it would only time out)
-        if (!StartWinsock()) return;
-        auto it = readers.find(h.addr);
-        std::shared_ptr<Reader> r = it != readers.end() ? it->second : std::make_shared<Reader>();
-        connected[h.addr] = r;
-
-        std::unique_lock<std::mutex> lock(r->mutex);
-        if (!r->busy && GetTickCount64() >= r->nextAt) {
-            r->busy = true;
-            std::thread(Read, r, h.addr).detach();
+    std::vector<Headphones> list = FindConnectedSony();
+    static bt_session::Gate<DeviceStatus> gate;  // see bt_session_gate.h
+    std::vector<std::uint64_t> connected;
+    for (const Headphones& h : list) connected.push_back(h.addr);
+    gate.Keep(connected);
+    if (list.empty() || !StartWinsock()) return;
+    for (const Headphones& h : list) {
+        const ULONGLONG now = GetTickCount64();
+        if (!gate.MayOpen(h.addr, now)) {
+            if (const DeviceStatus* last = gate.Last(h.addr)) ctx.out.push_back(*last);
+            continue;
         }
-        // Usually done well within this; otherwise the next poll picks the reading up.
-        r->finished.wait_for(lock, std::chrono::seconds(3), [&] { return !r->busy; });
-        if (!r->have || GetTickCount64() - r->readAt > kKeepReadingMs) continue;
-
+        SonyMdr::Battery b;
+        std::wstring upperName = Upper(h.name.c_str());
+        bool preferSingle = upperName.find(L"WH-") != std::wstring::npos ||
+                            upperName.find(L"ULT") != std::wstring::npos;
+        if (!ReadBattery(h.addr, kMdrV1, preferSingle, b) && !ReadBattery(h.addr, kMdrV2, preferSingle, b)) {
+            gate.Failed(h.addr, now);
+            continue;
+        }
         DeviceStatus s;
-        s.key = L"bt:" + h.container;  // the Bluetooth fallback's key, so it skips these headphones
-        s.name = h.name;
+        s.key = L"sonymdr:" + h.addrText;
+        s.name = h.name;  // the same name the Bluetooth fallback uses, so it skips these headphones
         s.via = L"Bluetooth";
         s.kind = DeviceKind::Headset;
-        s.percent = r->battery.level;
-        s.charging = r->battery.charging;
-        s.full = r->battery.full;
-        s.graceSec = 180;  // a busy link should not make them flicker
+        s.percent = b.level;
+        s.charging = b.charging;
+        if (b.dual) {
+            s.detail = L"L " + Pct(b.left) + L", R " + Pct(b.right);
+            if (b.caseLevel >= 0) s.detail += L", case " + Pct(b.caseLevel);
+            if (b.left >= 0) s.batteries.push_back({ L"Left", b.left, b.leftCharging, false });
+            if (b.right >= 0) s.batteries.push_back({ L"Right", b.right, b.rightCharging, false });
+            if (b.caseLevel >= 0) s.batteries.push_back({ L"Case", b.caseLevel, false, false });
+        }
+        s.graceSec = 180;  // a busy link (Headphones Connect open on a phone) should not make them flicker
+        gate.Succeeded(h.addr, now, s);
         ctx.out.push_back(s);
     }
-    readers.swap(connected);
-}
-
-// Charging status as the headphones send it: 0 not charging, 1 charging, 2 unknown, 3 charged.
-std::wstring DumpSonyHeadphones() {
-    std::wstring out = L"\nSony headphones paired with this PC:\n";
-    std::vector<Headphones> list = FindHeadphones();
-    if (list.empty()) out += L"  none\n";
-    for (const Headphones& h : list) {
-        out += L"  " + h.name + L"  [" + (h.classic ? L"connected" : h.le ? L"connected over LE Audio only" : L"not connected to this PC") + L"]";
-        SonyHeadphones::Battery b;
-        std::wstring why;
-        if (!h.classic && !h.le) out += L"\n";
-        else if (!StartWinsock()) out += L"  no Winsock\n";
-        else if (ReadBattery(h.addr, b, why)) out += L"  battery " + std::to_wstring(b.level) + L"%" + L", charging status " + std::to_wstring(b.status) + L"\n";
-        else out += L"  read failed: " + why + L"\n";
-    }
-    return out;
 }

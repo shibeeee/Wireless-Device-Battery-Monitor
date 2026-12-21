@@ -132,6 +132,16 @@ int main() {
     wchar_t* invalid[] = { exe, mode };
     assert(updates::RunApplyMode(1, normal) == -1);
     assert(updates::RunApplyMode(2, invalid) == 2);
+    // A normal start (no --update-finished) reports nothing and leaves any pending update alone.
+    assert(updates::ReportFinishedUpdate(L"test.exe") == nullptr);
+    assert(updates::ReportFinishedUpdate(nullptr) == nullptr);
     assert(!updates::FindInstallation(updates::ExecutablePath()).valid);
+    // Downloads go to the app's own folder, %LOCALAPPDATA%\WirelessBattery\updates\<32 hex>, not %TEMP%.
+    std::wstring root = updates::DownloadRoot();
+    const std::wstring suffix = L"\\WirelessBattery\\updates";
+    assert(root.size() > suffix.size() && root.compare(root.size() - suffix.size(), suffix.size(), suffix) == 0);
+    std::wstring download = updates::NewDownloadDirectory();
+    assert(download.size() == root.size() + 33 && download.compare(0, root.size() + 1, root + L"\\") == 0);
+    assert(GetFileAttributesW(download.c_str()) & FILE_ATTRIBUTE_DIRECTORY);  // empty; the app's cleanup removes it after a day
     std::puts("Update Windows tests passed (HTTP guards, cancel race, dialogs, versions, schedule, SHA-256, arguments).");
 }

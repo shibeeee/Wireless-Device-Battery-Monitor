@@ -97,5 +97,14 @@ int main() {
     for (const auto* url : { L"http://github.com/a", L"https://github.com.evil/a", L"https://user@github.com/a",
                              L"https://github.com:443/a", L"https://github.com/a#x", L"https://github.com/a\r\nx" })
         assert(!AllowedDownloadUrl(url));
+    assert(ScoopInstall(L"C:\\Users\\a\\scoop\\apps\\batteryhub\\current\\BatteryHub.exe"));
+    assert(ScoopInstall(L"C:\\Users\\a\\SCOOP\\Apps\\BatteryHub\\1.1.2\\BatteryHub.exe"));
+    assert(ScoopInstall(L"C:\\ProgramData\\scoop\\apps\\other-name\\current\\BatteryHub.exe"));
+    assert(ScoopInstall(L"D:\\tools\\apps\\batteryhub\\current\\BatteryHub.exe"));  // custom SCOOP root
+    assert(ScoopInstall(L"C:/Users/a/scoop/apps/batteryhub/current/BatteryHub.exe"));
+    for (const auto* path : { L"C:\\Program Files\\BatteryHub\\BatteryHub.exe", L"C:\\Users\\a\\Downloads\\BatteryHub\\BatteryHub.exe",
+                              L"D:\\tools\\apps\\other\\current\\BatteryHub.exe", L"C:\\scoop\\apps\\batteryhub\\BatteryHub.exe",
+                              L"C:\\scoop\\apps\\batteryhub\\current\\sub\\BatteryHub.exe", L"" })
+        assert(!ScoopInstall(path));
     std::puts("Update core tests passed (versions, strict JSON, release and asset validation).");
 }

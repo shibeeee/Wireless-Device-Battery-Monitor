@@ -27,7 +27,10 @@ $content = @"
 #define WB_VERSION_WSTRING L"$Version"
 #define WB_BUILD_CHANNEL "$Channel"
 #define WB_OFFICIAL_RELEASE $stable
+
 "@
+# A here-string drops the last line break; rc.exe (build-msvc.bat) fails with RC1004 without it.
+$content += "`r`n"
 if (-not (Test-Path -LiteralPath $path) -or [IO.File]::ReadAllText($path) -ne $content) {
     [IO.File]::WriteAllText($path, $content, [Text.UTF8Encoding]::new($false))
 }

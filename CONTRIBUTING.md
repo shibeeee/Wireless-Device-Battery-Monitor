@@ -49,6 +49,10 @@ Please open an issue with:
 ### Rules for drivers
 
 - **Read-only:** only send requests that read state. Never change settings, lighting or modes.
+  The one exception is the opt-in **Headset controls (HeadsetControl)** option (off by default): it runs
+  `headsetcontrol.exe` with a fixed setting only when the user clicks it in a headset's menu
+  (`src/headset_settings.h`, `src/drivers/headsetcontrol.cpp`). Polling, drivers and anything automatic
+  stay read-only; don't add settings that are sent on a poll, a timer, at startup or on reconnect.
 - **Exact matching:** only talk to devices you recognise by vendor and product ID, or by a
   vendor-specific collection that is unique to the protocol.
 - **Always time out:** a missing device must not stall the poll for more than about a second.
@@ -92,8 +96,10 @@ endpoint cannot be overridden for tests.
 Before packaging, run
 `powershell -NoProfile -File scripts/verify-windows-version.ps1 -ExpectedVersion 1.2.3`.
 `installer/build-installer.ps1 -Version 1.2.3` also runs this check before downloading dependencies.
-The `/WBUPDATE=1` installer path preserves existing startup/settings and leaves relaunch to the
-temporary helper. That helper remains under the original user, elevating only a global setup.
+The `/WBUPDATE=1` installer path preserves existing startup/settings. The app starts the verified
+setup directly (elevating only a global setup) with `/WBRELAUNCH=1`; setup closes the app, installs,
+and starts it again as the original user with `--update-finished=1` (or `=0` if setup did not
+complete), and that instance reports the result. The app never copies or renames its own exe.
 WinHTTP handles belong to the worker; cancellation is cooperative between finite-timeout calls.
 Final app shutdown joins that worker and can therefore wait for an in-flight network timeout.
 

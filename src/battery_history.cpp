@@ -1,7 +1,9 @@
 #include "battery_history.h"
 #include "history_model.h"
+#include "demo_history.h"
 #include "runtime_estimate.h"
 #include "i18n.h"
+#include "memory_trim.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -13,13 +15,16 @@ namespace battery_history {
 namespace {
 
 Store g_store;
+std::set<std::wstring> g_keysAtStartup;  // see KeysAtStartup()
 bool g_demo = false;
 std::wstring g_file;
 HWND g_view = nullptr;
-HWND g_btn24 = nullptr, g_btn7 = nullptr, g_btn30 = nullptr, g_btnClear = nullptr;
+HWND g_btn24 = nullptr, g_btn7 = nullptr, g_btn30 = nullptr, g_btnClear = nullptr, g_btnDashboard = nullptr;
+void (*g_openDashboard)(const std::wstring& key) = nullptr;
 std::wstring g_key, g_name;
 int g_days = 7;
-constexpr int k24Hours = 201, k7Days = 202, k30Days = 203, kClear = 204;
+constexpr int k24Hours = 201, k7Days = 202, k30Days = 203, kClear = 204, kDashboard = 205;
+constexpr wchar_t kUndoGlyph = 0xE7A7;  // Segoe Fluent Icons / MDL2 "Undo", on the return button
 constexpr int64_t kSecondsPerDay = 86400;
 constexpr DWORD kMaxFileBytes = 4 * 1024 * 1024;
 constexpr DWORD kCompactAfterBytes = 1024 * 1024;
@@ -69,6 +74,16 @@ bool Rewrite() {
     return true;
 }
 
+// Applies `change` to the store and saves it; undone if the file could not be saved.
+template <class Change>
+bool ChangeAndSave(Change change) {
+    Store before = g_store;
+    change(g_store);
+    if (Rewrite()) return true;
+    g_store = std::move(before);
+    return false;
+}
+
 void Append(const Sample& s) {
     if (g_file.empty()) return;
     const std::string line = Encode(s);
@@ -106,24 +121,10 @@ void Load() {
     if (data != g_store.Serialize()) Rewrite(); // remove expired/malformed/incomplete records at startup
 }
 
-std::vector<Sample> DemoSamples(int64_t now) {
-    // Only for --demo UI previews, never added to g_store or persisted.
-    std::vector<Sample> points;
-    const int64_t start = now - 30 * kSecondsPerDay;
-    for (int i = 0; i <= 720; i += 3) {
-        const int cycleHour = (i + 60) % 120; // five-day discharge/recharge cycle
-        const bool charging = cycleHour >= 108 && cycleHour <= 114;
-        int pct = cycleHour < 108 ? 96 - cycleHour / 2 :
-                  cycleHour == 108 ? 60 : cycleHour == 111 ? 78 : 96;
-        points.push_back({g_key, start + static_cast<int64_t>(i) * 3600, pct, charging});
-    }
-    return points;
-}
-
 std::vector<Sample> Visible(int64_t now) {
     const int64_t since = now - static_cast<int64_t>(g_days) * kSecondsPerDay;
     if (!g_demo) return g_store.For(g_key, since, now);
-    auto points = DemoSamples(now);
+    auto points = DemoSamples(g_key, now);
     points.erase(std::remove_if(points.begin(), points.end(), [since](const Sample& s) {
         return s.timestamp < since;
     }), points.end());
@@ -157,6 +158,7 @@ HFONT g_uiFont = nullptr;
 HFONT g_uiBold = nullptr;
 HFONT g_uiTitle = nullptr;
 HFONT g_uiValue = nullptr;
+HFONT g_uiIcon = nullptr;  // Segoe Fluent Icons (MDL2 Assets on Windows 10) for the return button's glyph
 
 int Ui(HWND w, int logical) {
     const UINT dpi = w ? GetDpiForWindow(w) : 96;
@@ -185,6 +187,22 @@ HFONT CreateUiFont(HWND w, int points, int weight) {
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
 
+HFONT CreateIconFont(HWND w, int points) {
+    HDC dc = GetDC(w);
+    const int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96;
+    for (const wchar_t* face : {L"Segoe Fluent Icons", L"Segoe MDL2 Assets"}) {
+        HFONT f = CreateFontW(-MulDiv(points, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+        wchar_t got[LF_FACESIZE] = {};
+        HGDIOBJ old = dc ? SelectObject(dc, f) : nullptr;
+        if (dc) { GetTextFaceW(dc, LF_FACESIZE, got); SelectObject(dc, old); }
+        if (!_wcsicmp(got, face)) { if (dc) ReleaseDC(w, dc); return f; }
+        DeleteObject(f);
+    }
+    if (dc) ReleaseDC(w, dc);
+    return nullptr;
+}
+
 void SetControlFont(HWND h) {
     if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(
         g_uiFont ? g_uiFont : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
@@ -203,6 +221,8 @@ void Layout(HWND w) {
     if (g_btn7) MoveWindow(g_btn7, margin + buttonWidth + gap, y, buttonWidth, height, TRUE);
     if (g_btn30) MoveWindow(g_btn30, margin + 2 * (buttonWidth + gap), y, buttonWidth, height, TRUE);
     if (g_btnClear) MoveWindow(g_btnClear, right - margin - Ui(w, 192), y, Ui(w, 192), height, TRUE);
+    // In the heading row, right-aligned: the title is shortened to leave room for it.
+    if (g_btnDashboard) MoveWindow(g_btnDashboard, right - margin - Ui(w, 210), Ui(w, 74), Ui(w, 210), height, TRUE);
 }
 
 void Label(HDC dc, const std::wstring& str, RECT r, COLORREF color,
@@ -247,6 +267,13 @@ void DrawHistoryButton(const DRAWITEMSTRUCT* item) {
         g_uiFont ? g_uiFont : GetStockObject(DEFAULT_GUI_FONT)));
     RECT label = item->rcItem;
     InflateRect(&label, -Ui(item->hwndItem, 8), 0);
+    if (item->CtlID == kDashboard && g_uiIcon) {  // undo arrow, then the text
+        RECT glyph{label.left + Ui(item->hwndItem, 4), label.top, label.left + Ui(item->hwndItem, 28), label.bottom};
+        SelectObject(item->hDC, g_uiIcon);
+        Label(item->hDC, std::wstring(1, kUndoGlyph), glyph, P().blue, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        SelectObject(item->hDC, g_uiFont ? g_uiFont : GetStockObject(DEFAULT_GUI_FONT));
+        label.left = glyph.right;
+    }
     Label(item->hDC, text, label, textColor, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     SelectObject(item->hDC, oldFont);
     // The blue border above is the keyboard-focus indicator, so DrawFocusRect is not needed.
@@ -295,13 +322,14 @@ void Paint(HWND w) {
     const int64_t now = UtcNow();
     const auto points = Visible(now);
     const Stats stats = Summarize(points);
-    const auto forecastPoints = g_demo ? DemoSamples(now) : g_store.For(g_key, now - kRetentionSeconds, now);
+    const auto forecastPoints = g_demo ? DemoSamples(g_key, now) : g_store.For(g_key, now - kRetentionSeconds, now);
     const RuntimeEstimate forecast = EstimateRuntime(forecastPoints, now);
 
     // Headline and a separate subtitle row: they never overlap statistic cards.
     HFONT saved = static_cast<HFONT>(SelectObject(dc, g_uiTitle ? g_uiTitle : GetStockObject(DEFAULT_GUI_FONT)));
+    const int titleRight = width - margin - (g_btnDashboard ? Ui(w, 222) : 0);  // room for "Return to dashboard"
     Label(dc, std::wstring(T(L"Battery history")) + L"  •  " + g_name,
-          RECT{margin, Ui(w, 73), width - margin, Ui(w, 113)}, P().text);
+          RECT{margin, Ui(w, 73), titleRight, Ui(w, 113)}, P().text);
     SelectObject(dc, saved);
     if (g_demo) {
         Label(dc, T(L"Demo readings (not saved)"),
@@ -470,7 +498,7 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (lp && !lstrcmpW(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet")) {
                 ApplyTheme(w);
                 InvalidateRect(w, nullptr, TRUE);
-                for (HWND b : {g_btn24, g_btn7, g_btn30, g_btnClear}) if (b) InvalidateRect(b, nullptr, TRUE);
+                for (HWND b : {g_btn24, g_btn7, g_btn30, g_btnClear, g_btnDashboard}) if (b) InvalidateRect(b, nullptr, TRUE);
             }
             break;
         case WM_CREATE: {
@@ -479,6 +507,7 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             g_uiBold = CreateUiFont(w, 13, FW_SEMIBOLD);
             g_uiTitle = CreateUiFont(w, 17, FW_SEMIBOLD);
             g_uiValue = CreateUiFont(w, 16, FW_SEMIBOLD);
+            g_uiIcon = CreateIconFont(w, 11);
             const HINSTANCE inst = GetModuleHandleW(nullptr);
             g_btn24 = CreateWindowExW(0, L"BUTTON", T(L"Last 24 hours"),
                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 110, 28,
@@ -492,7 +521,11 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             g_btnClear = CreateWindowExW(0, L"BUTTON", T(L"Clear device history"),
                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 145, 28,
                                         w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kClear)), inst, nullptr);
-            for (HWND b : {g_btn24, g_btn7, g_btn30, g_btnClear}) SetControlFont(b);
+            if (g_openDashboard)
+                g_btnDashboard = CreateWindowExW(0, L"BUTTON", T(L"Return to dashboard"),
+                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 210, 28,
+                                                w, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDashboard)), inst, nullptr);
+            for (HWND b : {g_btn24, g_btn7, g_btn30, g_btnClear, g_btnDashboard}) SetControlFont(b);
             EnableWindow(g_btnClear, g_demo ? FALSE : TRUE);
             Layout(w);
             return 0;
@@ -514,16 +547,19 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 case k24Hours: g_days = 1; break;
                 case k7Days:   g_days = 7; break;
                 case k30Days:  g_days = 30; break;
+                case kDashboard:
+                    if (g_openDashboard) {
+                        const std::wstring key = g_key;  // the viewer's state goes with the window
+                        DestroyWindow(w);
+                        g_openDashboard(key);
+                    }
+                    return 0;
                 case kClear:
                     if (!g_demo && MessageBoxW(w, T(L"Clear battery history for this device?"),
                                                T(L"Battery history"), MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                        Store before = g_store;
-                        g_store.Clear(g_key);
-                        if (!Rewrite()) {
-                            g_store = std::move(before);
+                        if (!ChangeAndSave([](Store& s) { s.Clear(g_key); }))
                             MessageBoxW(w, T(L"Could not save history changes."),
                                         T(L"Battery history"), MB_OK | MB_ICONWARNING);
-                        }
                     }
                     break;
                 default: return 0;
@@ -535,12 +571,14 @@ LRESULT CALLBACK ViewProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLOSE: DestroyWindow(w); return 0;
         case WM_DESTROY:
             g_view = nullptr;
-            g_btn24 = g_btn7 = g_btn30 = g_btnClear = nullptr;
+            g_btn24 = g_btn7 = g_btn30 = g_btnClear = g_btnDashboard = nullptr;
             if (g_uiFont) DeleteObject(g_uiFont);
             if (g_uiBold) DeleteObject(g_uiBold);
             if (g_uiTitle) DeleteObject(g_uiTitle);
             if (g_uiValue) DeleteObject(g_uiValue);
-            g_uiFont = g_uiBold = g_uiTitle = g_uiValue = nullptr;
+            if (g_uiIcon) DeleteObject(g_uiIcon);
+            g_uiFont = g_uiBold = g_uiTitle = g_uiValue = g_uiIcon = nullptr;
+            memory_trim::Soon();
             return 0;
     }
     return DefWindowProcW(w, msg, wp, lp);
@@ -556,6 +594,38 @@ void Initialize(bool demo) {
         g_file = HistoryPath();
         Load();
     }
+    g_keysAtStartup.clear();
+    for (const auto& s : g_store.samples) g_keysAtStartup.insert(s.key);
+}
+
+const std::set<std::wstring>& KeysAtStartup() { return g_keysAtStartup; }
+
+bool ClearDevice(const std::wstring& key) {
+    if (g_demo) return true;
+    bool any = false;
+    for (const auto& s : g_store.samples) any |= s.key == key;
+    if (!any) return true;
+    Store before = g_store;
+    g_store.Clear(key);
+    if (!Rewrite()) {
+        g_store = std::move(before);
+        return false;
+    }
+    if (g_view && key == g_key) InvalidateRect(g_view, nullptr, FALSE);
+    return true;
+}
+
+std::set<std::wstring> Keys() {
+    std::set<std::wstring> out;
+    for (const auto& s : g_store.samples) out.insert(s.key);
+    return out;
+}
+
+long long LastReadingTime(const std::wstring& key) {
+    long long t = 0;
+    for (const auto& s : g_store.samples)
+        if (s.key == key && s.timestamp > t) t = s.timestamp;
+    return t;
 }
 
 void Observe(const std::wstring& key, int percent, bool charging) {
@@ -565,6 +635,66 @@ void Observe(const std::wstring& key, int percent, bool charging) {
         Append(s);
         if (g_view && key == g_key) InvalidateRect(g_view, nullptr, FALSE);
     }
+}
+
+double HoursRemaining(const std::wstring& key) {
+    if (key.empty()) return -1;
+    const int64_t now = UtcNow();
+    const auto points = g_demo ? DemoSamples(key, now) : g_store.For(key, now - kRetentionSeconds, now);
+    const RuntimeEstimate forecast = EstimateRuntime(points, now);
+    return forecast.state == RuntimeState::Ready ? forecast.hoursRemaining : -1;
+}
+
+std::wstring RemainingText(const std::wstring& key) {
+    const double hours = HoursRemaining(key);
+    return hours >= 0 ? FormatRemaining(hours) : L"";
+}
+
+std::wstring FormatHours(double hours) { return FormatRemaining(hours); }
+
+double RoughHoursRemaining(const std::wstring& key) {
+    if (key.empty()) return -1;
+    const int64_t now = UtcNow();
+    auto points = g_demo ? DemoSamples(key, now) : g_store.For(key, now - kRetentionSeconds, now);
+    if (points.size() < 2) return -1;
+    std::stable_sort(points.begin(), points.end(), [](const Sample& a, const Sample& b) { return a.timestamp < b.timestamp; });
+    const Sample& latest = points.back();
+    if (latest.charging || latest.percent <= 0 || now - latest.timestamp > 24 * 3600) return -1;
+    // the current discharge: back from the latest reading while not charging and not rising
+    size_t start = points.size() - 1;
+    while (start > 0 && !points[start - 1].charging && points[start - 1].percent >= points[start].percent) --start;
+    const double hours = (latest.timestamp - points[start].timestamp) / 3600.0;
+    const int drop = points[start].percent - latest.percent;
+    if (hours < 1.0 || drop < 1) return -1;
+    const double perHour = drop / hours;
+    const double left = latest.percent / perHour;
+    return std::isfinite(left) && left <= 90.0 * 24.0 ? left : -1;
+}
+
+std::vector<Point> Recent(const std::wstring& key, int hours) {
+    std::vector<Point> out;
+    if (key.empty() || hours <= 0) return out;
+    const int64_t now = UtcNow();
+    const auto points = g_demo ? DemoSamples(key, now) : g_store.For(key, now - (int64_t)hours * 3600, now);
+    for (const auto& s : points)
+        if (s.timestamp >= now - (int64_t)hours * 3600) out.push_back({ s.timestamp - now, s.percent, s.charging });
+    std::sort(out.begin(), out.end(), [](const Point& a, const Point& b) { return a.secondsAgo < b.secondsAgo; });
+    return out;
+}
+
+std::wstring TimeToEmpty(const std::wstring& key) {
+    if (g_demo) return {};
+    const int64_t now = UtcNow();
+    const RuntimeEstimate forecast = EstimateRuntime(g_store.For(key, now - kRetentionSeconds, now), now);
+    if (forecast.state != RuntimeState::Ready || forecast.hoursRemaining <= 0) return {};
+    return FormatRemaining(forecast.hoursRemaining);
+}
+
+std::wstring EstimatedRuntimeText(const std::wstring& key) {
+    if (key.empty()) return {};
+    const int64_t now = UtcNow();
+    const auto samples = g_demo ? DemoSamples(key, now) : g_store.For(key, now - kRetentionSeconds, now);
+    return CompactRuntimeText(EstimateRuntime(samples, now));
 }
 
 void Show(HWND owner, const std::wstring& key, const std::wstring& displayName) {
@@ -598,5 +728,14 @@ void Show(HWND owner, const std::wstring& key, const std::wstring& displayName) 
     UpdateWindow(g_view);
     SetForegroundWindow(g_view);
     (void)owner; // viewer is independent of the hidden tray message window
+}
+void SetDashboardOpener(void (*open)(const std::wstring& key)) { g_openDashboard = open; }
+const Store& GetStore() { return g_store; }
+
+bool ClearAll() {
+    if (g_demo) return true;
+    if (!ChangeAndSave([](Store& s) { s.samples.clear(); })) return false;
+    if (g_view) InvalidateRect(g_view, nullptr, TRUE);
+    return true;
 }
 } // namespace battery_history

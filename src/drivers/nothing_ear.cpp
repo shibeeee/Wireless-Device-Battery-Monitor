@@ -8,6 +8,7 @@
 #include <ws2bth.h>
 
 #include "drivers.h"
+#include "bt_session_gate.h"
 #include "nothing_ear_protocol.h"
 
 #include <setupapi.h>
@@ -124,10 +125,22 @@ std::wstring Pct(int v) { return v >= 0 ? std::to_wstring(v) + L"%" : L"-"; }
 
 void PollNothingEar(PollContext& ctx) {
     std::vector<Earbuds> list = FindConnectedEarbuds();
+    static bt_session::Gate<DeviceStatus> gate;  // see bt_session_gate.h
+    std::vector<std::uint64_t> connected;
+    for (const Earbuds& b : list) connected.push_back(b.addr);
+    gate.Keep(connected);
     if (list.empty() || !StartWinsock()) return;
     for (const Earbuds& b : list) {
+        const ULONGLONG now = GetTickCount64();
+        if (!gate.MayOpen(b.addr, now)) {
+            if (const DeviceStatus* last = gate.Last(b.addr)) ctx.out.push_back(*last);
+            continue;
+        }
         NothingEar::Status st;
-        if (!ReadStatus(b.addr, st)) continue;
+        if (!ReadStatus(b.addr, st)) {
+            gate.Failed(b.addr, now);
+            continue;
+        }
         DeviceStatus s;
         s.key = L"nothingear:" + b.addrText;
         s.name = b.name;
@@ -138,7 +151,11 @@ void PollNothingEar(PollContext& ctx) {
         s.charging = st.leftCharging || st.rightCharging;
         s.detail = L"L " + Pct(st.left) + L", R " + Pct(st.right);
         if (st.caseLevel >= 0) s.detail += L", case " + Pct(st.caseLevel);
+        if (st.left >= 0) s.batteries.push_back({ L"Left", st.left, st.leftCharging, st.left >= 100 && st.leftCharging });  // PR #3946
+        if (st.right >= 0) s.batteries.push_back({ L"Right", st.right, st.rightCharging, st.right >= 100 && st.rightCharging });
+        if (st.caseLevel >= 0) s.batteries.push_back({ L"Case", st.caseLevel, st.caseCharging, st.caseLevel >= 100 && st.caseCharging });
         s.graceSec = 180;
+        gate.Succeeded(b.addr, now, s);
         ctx.out.push_back(s);
     }
 }

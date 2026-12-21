@@ -119,7 +119,19 @@ For this legacy format, states 1/2 mean discharging/charging. A charging percent
 unknown and is preserved as unknown. Transition state 0, unrelated `BC` reports, malformed packets,
 and percentages above 100 are ignored. Legacy support has automated coverage, but has not been
 verified with a physical legacy mouse here. This interpretation is restricted to product IDs
-`1215/4415` (VT3 Pro), `1233/4433` (VT1 Pro Max) and their 7-byte input collection.
+`1215/4415` (VT3 Pro), `1233/4433` (VT1 Pro Max), `1244` (VT3 Pro Max receiver), `185A` (VT9 Pro
+receiver) and their 7-byte input collection.
+
+The **VT9 Pro** (receiver `24AE:185A`) was tested on Windows on 2026-11-17 over its 2.4 GHz receiver.
+It exposes a 7-byte `FF00:0002` collection that pushes the legacy status frame roughly every 3 s
+(captured passively, nothing was sent to the device):
+
+```text
+BB B0 42 20 03 01 41    # state 1 (discharging), 0x41 = 65%, matched the level shown on the mouse
+```
+
+The cable PID is not known, so the model table entry uses `0x0000` for it and the device key stays
+`rapoo:185A`.
 
 The VT1 Pro Max (receiver `24AE:1233`, cable `24AE:4433`, mouse firmware 222, dongle firmware 213)
 was added from USBPcap captures its owner attached to issue #136. The `--dump` output lists the

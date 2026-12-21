@@ -1,68 +1,64 @@
 #pragma once
-// Sony "MDR" frames on the Bluetooth RFCOMM channel of the WH-1000XM6 (protocol version 2).
-// Kept independent of Win32 so captured frames can be unit-tested without the headphones.
+// Sony Bluetooth headphones / earbuds ("MDR" protocol used by the Sony Headphones Connect app).
+// Kept independent of Win32 so captured frames can be checked without the headphones.
 //
-// Frame:  3E [escaped: type, seq, len (4 bytes, big endian), payload..., checksum] 3C
-//   checksum = 8-bit sum of type, seq, len and payload
-//   escape   = 3C / 3D / 3E inside the frame are sent as 3D followed by (byte & 0xEF)
-//   type     = 0x01 ACK (no payload), 0x0C MDR command / reply, 0x0E second MDR table (notifications)
-//   ACK      = sent for every received command, with seq = 1 - (that command's seq); the
-//              headphones' ACK carries the seq to use for the next command.
-// Read-only commands used here:
-//   22 00 / 22 08   ask for the battery (plain, or "with threshold" on newer firmware)
-//   00 00           ask for the protocol info (the official app's first command)
-// Battery reply:  23 (reply) or 25 (notification), type 00 / 08, level 0..100, status
-//   status: 0 not charging, 1 charging, 2 unknown, 3 charged
-// Sources: mos9527/SonyHeadphonesClient (libmdr, ProtocolV2T1.hpp; WH-1000XM6 listed as supported)
-// and Gadgetbridge (service/devices/sony/headphones, Message.java and SonyProtocolImplV2.java).
+// Frame:   3E [type][seq][len: 4 bytes big-endian][payload...][checksum] 3C
+//   checksum = sum of type, seq, len and payload bytes, low 8 bits
+//   inside the frame 3C / 3D / 3E are escaped as 3D followed by (byte & 0xEF)
+// Types:   0x01 ACK (no payload, seq = 1 - acknowledged seq), 0x0C command / reply
+// Read-only requests sent by the driver:
+//   00 00         protocol info (the headphones answer 01 ...; some ignore requests until asked)
+//   10 <type>     battery level, type 00 = headphones, 01 = left + right earbuds, 0A = case
+// Replies:
+//   11 00 <level> <charging>                                   single battery
+//   11 01 <left> <left charging> <right> <right charging>      earbuds (0 = earbud not connected)
+//   11 0A <level> <charging>                                   case
+// Protocol v2 (WF-C510, WF-1000XM4/XM5, LinkBuds, WH-1000XM5 ...; the protocol info reply has an
+// 8-byte payload instead of 4):
+//   06 00         Table-1 supported functions -> 07 00 <n> (<funcType> <priority>) * n
+//                 battery functions: 20/28 = single (00/08), 21/29 = dual (01/09), 22/2A = case (02/0A)
+//   22 <type>     battery level -> 23 <type> ..., same layouts as above (types 08/09/0A append threshold bytes)
+// Sources: Gadgetbridge (devices/sony/headphones: Message.java, MessageType.java,
+// protocol/impl/v1/SonyProtocolImplV1.java, protocol/impl/v2/SonyProtocolImplV2.java, BatteryType.java)
+// and MDR v2 Table-1 specification (sonymdr_open connect_common_power.md).
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
-namespace SonyHeadphones {
+namespace SonyMdr {
 
-constexpr std::uint8_t kStart = 0x3E;
-constexpr std::uint8_t kEnd = 0x3C;
-constexpr std::uint8_t kEscape = 0x3D;
-constexpr std::uint8_t kEscapeMask = 0xEF;
+constexpr std::uint8_t kStart = 0x3E, kEnd = 0x3C, kEscape = 0x3D;
+constexpr std::uint8_t kTypeAck = 0x01, kTypeCommand = 0x0C;
+constexpr std::uint8_t kBatterySingle = 0x00, kBatteryDual = 0x01, kBatteryCase = 0x0A;
+constexpr std::uint8_t kBatteryCasePlain = 0x02;  // v2 CRADLE_BATTERY (without threshold)
+constexpr std::uint8_t kBatterySingleV2 = 0x08;   // v2 BATTERY_WITH_THRESHOLD
+constexpr std::uint8_t kBatteryDualV2 = 0x09;     // v2 LR_BATTERY_WITH_THRESHOLD; 0x01 is LEFT_RIGHT_BATTERY
+constexpr std::uint8_t kSupportFuncRequest = 0x06, kSupportFuncReply = 0x07;
+constexpr std::uint8_t kBatteryRequestV1 = 0x10, kBatteryReplyV1 = 0x11;
+constexpr std::uint8_t kBatteryRequestV2 = 0x22, kBatteryReplyV2 = 0x23;
 
-constexpr std::uint8_t kTypeAck = 0x01;
-constexpr std::uint8_t kTypeCommand = 0x0C;
-constexpr std::uint8_t kTypeCommand2 = 0x0E;
-
-constexpr std::uint8_t kProtocolInfoGet = 0x00;
-constexpr std::uint8_t kProtocolInfoRet = 0x01;
-constexpr std::uint8_t kPowerGetStatus = 0x22;
-constexpr std::uint8_t kPowerRetStatus = 0x23;
-constexpr std::uint8_t kPowerNotifyStatus = 0x25;
-constexpr std::uint8_t kBattery = 0x00;
-constexpr std::uint8_t kBatteryWithThreshold = 0x08;
-
-struct Frame {
+struct Message {
     std::uint8_t type = 0;
     std::uint8_t seq = 0;
     std::vector<std::uint8_t> payload;
 };
 
-struct Battery {
-    std::uint8_t status = 2;  // as sent: 0 not charging, 1 charging, 2 unknown, 3 charged
-    int level = -1;
-    bool charging = false;
-    bool full = false;
-};
-
 inline std::vector<std::uint8_t> Encode(std::uint8_t type, std::uint8_t seq, const std::vector<std::uint8_t>& payload) {
-    std::vector<std::uint8_t> body = { type, seq, (std::uint8_t)(payload.size() >> 24), (std::uint8_t)(payload.size() >> 16),
-                                       (std::uint8_t)(payload.size() >> 8), (std::uint8_t)payload.size() };
-    body.insert(body.end(), payload.begin(), payload.end());
+    std::vector<std::uint8_t> raw = { type, seq };
+    std::uint32_t n = (std::uint32_t)payload.size();
+    raw.push_back((std::uint8_t)(n >> 24));
+    raw.push_back((std::uint8_t)(n >> 16));
+    raw.push_back((std::uint8_t)(n >> 8));
+    raw.push_back((std::uint8_t)n);
+    raw.insert(raw.end(), payload.begin(), payload.end());
     std::uint8_t sum = 0;
-    for (std::uint8_t b : body) sum = (std::uint8_t)(sum + b);
-    body.push_back(sum);
+    for (std::uint8_t b : raw) sum = (std::uint8_t)(sum + b);
+    raw.push_back(sum);
     std::vector<std::uint8_t> out = { kStart };
-    for (std::uint8_t b : body) {
+    for (std::uint8_t b : raw) {
         if (b == kStart || b == kEnd || b == kEscape) {
             out.push_back(kEscape);
-            out.push_back((std::uint8_t)(b & kEscapeMask));
+            out.push_back((std::uint8_t)(b & 0xEF));
         } else {
             out.push_back(b);
         }
@@ -71,134 +67,121 @@ inline std::vector<std::uint8_t> Encode(std::uint8_t type, std::uint8_t seq, con
     return out;
 }
 
-inline std::vector<std::uint8_t> Ack(std::uint8_t receivedSeq) {
-    return Encode(kTypeAck, (std::uint8_t)(1 - receivedSeq), {});
-}
-
-inline std::vector<std::uint8_t> ProtocolInfoQuery(std::uint8_t seq) {
-    return Encode(kTypeCommand, seq, { kProtocolInfoGet, 0x00 });
-}
-
-inline std::vector<std::uint8_t> BatteryQuery(std::uint8_t seq, std::uint8_t batteryType) {
-    return Encode(kTypeCommand, seq, { kPowerGetStatus, batteryType });
-}
-
-// Decodes every complete frame in data[0, size) into `out` and returns how many bytes were used,
-// so the caller can keep an incomplete frame at the end for the next read. Frames with a bad
-// checksum or length are dropped.
-inline std::size_t ParseFrames(const std::uint8_t* data, std::size_t size, std::vector<Frame>& out) {
-    std::size_t used = 0;
-    std::size_t i = 0;
-    while (data && i < size) {
-        if (data[i] != kStart) { used = ++i; continue; }
-        std::size_t end = i + 1;
-        while (end < size && data[end] != kEnd && data[end] != kStart) ++end;
-        if (end >= size) break;           // incomplete: keep it
-        if (data[end] == kStart) {        // a new frame starts before this one ended
-            used = i = end;
+// Takes the first complete, valid frame out of `buf` (dropping anything before it).
+// Returns false when no complete frame is buffered yet.
+inline bool TakeMessage(std::vector<std::uint8_t>& buf, Message& msg) {
+    for (;;) {
+        std::size_t start = 0;
+        while (start < buf.size() && buf[start] != kStart) start++;
+        if (start) buf.erase(buf.begin(), buf.begin() + start);
+        if (buf.empty()) return false;
+        std::size_t end = 1;
+        while (end < buf.size() && buf[end] != kEnd && buf[end] != kStart) end++;
+        if (end >= buf.size()) return false;           // frame not complete yet
+        if (buf[end] == kStart) {                      // truncated frame: resync on the next start byte
+            buf.erase(buf.begin(), buf.begin() + end);
             continue;
         }
-        std::vector<std::uint8_t> body;
-        bool ok = true;
-        for (std::size_t k = i + 1; k < end; ++k) {
-            if (data[k] == kEscape) {
-                if (++k >= end) { ok = false; break; }
-                body.push_back((std::uint8_t)(data[k] | (std::uint8_t)~kEscapeMask));
+        std::vector<std::uint8_t> raw;
+        bool bad = false;
+        for (std::size_t i = 1; i < end; i++) {
+            if (buf[i] == kEscape) {
+                if (++i >= end) { bad = true; break; }
+                raw.push_back((std::uint8_t)(buf[i] | 0x10));
             } else {
-                body.push_back(data[k]);
+                raw.push_back(buf[i]);
             }
         }
-        used = i = end + 1;
-        if (!ok || body.size() < 7) continue;
+        buf.erase(buf.begin(), buf.begin() + end + 1);
+        if (bad || raw.size() < 7) continue;
+        std::uint32_t n = ((std::uint32_t)raw[2] << 24) | ((std::uint32_t)raw[3] << 16) | ((std::uint32_t)raw[4] << 8) | raw[5];
+        if (n != raw.size() - 7) continue;
         std::uint8_t sum = 0;
-        for (std::size_t k = 0; k + 1 < body.size(); ++k) sum = (std::uint8_t)(sum + body[k]);
-        if (sum != body.back()) continue;
-        std::size_t len = ((std::size_t)body[2] << 24) | ((std::size_t)body[3] << 16) | ((std::size_t)body[4] << 8) | body[5];
-        if (len != body.size() - 7) continue;
-        Frame f;
-        f.type = body[0];
-        f.seq = body[1];
-        f.payload.assign(body.begin() + 6, body.end() - 1);
-        out.push_back(f);
+        for (std::size_t i = 0; i + 1 < raw.size(); i++) sum = (std::uint8_t)(sum + raw[i]);
+        if (sum != raw.back()) continue;
+        msg.type = raw[0];
+        msg.seq = raw[1];
+        msg.payload.assign(raw.begin() + 6, raw.end() - 1);
+        return true;
     }
-    return used;
 }
 
-// Every frame except an ACK must be acknowledged, or the headphones send it again.
-inline bool NeedsAck(const Frame& f) { return f.type == kTypeCommand || f.type == kTypeCommand2; }
+struct Battery {
+    int level = -1;      // headphones, or the lower earbud
+    int left = -1, right = -1, caseLevel = -1;
+    bool charging = false;
+    bool leftCharging = false, rightCharging = false;
+    bool dual = false;
+};
 
-inline bool IsProtocolInfoReply(const Frame& f) {
-    return f.type == kTypeCommand && !f.payload.empty() && f.payload[0] == kProtocolInfoRet;
-}
+struct BatteryCaps {
+    bool known = false;  // true when RET_SUPPORT_FUNCTION listed a battery function
+    bool hasSingle = false;
+    std::uint8_t singleType = kBatterySingle;
+    bool hasDual = false;
+    std::uint8_t dualType = kBatteryDual;
+    bool hasCase = false;
+    std::uint8_t caseType = kBatteryCase;
+};
 
-inline bool ParseBattery(const Frame& f, Battery& out) {
-    const auto& p = f.payload;
-    if (f.type != kTypeCommand || p.size() < 4) return false;
-    if (p[0] != kPowerRetStatus && p[0] != kPowerNotifyStatus) return false;
-    if (p[1] != kBattery && p[1] != kBatteryWithThreshold) return false;
-    if (p[2] > 100) return false;
-    out.level = p[2];
-    out.status = p[3];
-    out.charging = p[3] == 1;
-    out.full = p[3] == 3;
+// Parses v2 Table-1 RET_SUPPORT_FUNCTION: [0x07, 0x00, n, (funcType, priority) * n].
+// Determines whether the device reports single headphones battery or dual (L/R) earbuds + case.
+inline bool ParseSupportFunctions(const std::vector<std::uint8_t>& p, BatteryCaps& caps) {
+    if (p.size() < 3 || p[0] != kSupportFuncReply || p[1] != 0x00) return false;
+    const std::size_t n = p[2];
+    if (p.size() < 3 + 2 * n) return false;
+    caps = BatteryCaps{};
+    for (std::size_t i = 0; i < n; i++) {
+        switch (p[3 + 2 * i]) {
+            case 0x20: caps.hasSingle = true; caps.singleType = kBatterySingle; break;
+            case 0x28: caps.hasSingle = true; caps.singleType = kBatterySingleV2; break;
+            case 0x21: caps.hasDual = true; caps.dualType = kBatteryDual; break;
+            case 0x29: caps.hasDual = true; caps.dualType = kBatteryDualV2; break;
+            case 0x22: caps.hasCase = true; caps.caseType = kBatteryCasePlain; break;
+            case 0x2A: caps.hasCase = true; caps.caseType = kBatteryCase; break;
+            default: break;
+        }
+    }
+    caps.known = caps.hasSingle || caps.hasDual;
     return true;
 }
 
-// The whole read-only conversation, independent of sockets and clocks so it can be tested:
-//   1. Begin(): the protocol info query (seq 0), as the official app does first.
-//   2. Once the headphones answer it, or after kInfoWaitMs without an answer, Poll() hands out the
-//      plain battery query; while that stays unanswered, every kRetryMs the other variant ("with
-//      threshold", used by newer firmware), then the plain one again.
-//   3. Receive() takes whatever bytes arrived and returns the ACKs to send back.
-// The sequence number alternates 0, 1, 0 ... with every command we send (each ACK the headphones
-// send back carries exactly that next number).
-class Session {
-public:
-    static constexpr std::uint64_t kInfoWaitMs = 1000;
-    static constexpr std::uint64_t kRetryMs = 600;
+inline int Level(std::uint8_t v) { return v <= 100 ? v : -1; }
 
-    std::vector<std::uint8_t> Begin(std::uint64_t nowMs) {
-        beganAt_ = nowMs;
-        seq_ = 0;
-        return ProtocolInfoQuery(seq_);
+// Applies a battery reply (payload starting with 0x11, or 0x23 / 0x25 in protocol v2) to `b`.
+// Returns false for other payloads.
+inline bool ParseBattery(const std::vector<std::uint8_t>& p, Battery& b) {
+    if (p.size() < 4) return false;
+    if (p[0] == kBatteryReplyV2 || p[0] == 0x25) {
+        std::vector<std::uint8_t> q(p);
+        q[0] = kBatteryReplyV1;
+        if (q[1] == kBatterySingleV2) q[1] = kBatterySingle;
+        else if (q[1] == kBatteryDualV2) q[1] = kBatteryDual;
+        else if (q[1] == kBatteryCasePlain) q[1] = kBatteryCase;
+        return ParseBattery(q, b);
     }
-
-    std::vector<std::uint8_t> Poll(std::uint64_t nowMs) {
-        static constexpr std::uint8_t kTypes[] = { kBattery, kBatteryWithThreshold };
-        if (done_ || (!ready_ && nowMs - beganAt_ < kInfoWaitMs) || (sent_ > 0 && nowMs - sentAt_ < kRetryMs)) return {};
-        seq_ = (std::uint8_t)(1 - seq_);
-        sentAt_ = nowMs;
-        return BatteryQuery(seq_, kTypes[sent_++ % 2]);
+    if (p[0] != kBatteryReplyV1) return false;
+    if (p[1] == kBatterySingle) {
+        b.level = Level(p[2]);
+        b.charging = p[3] == 1;
+        return b.level >= 0;
     }
-
-    std::vector<std::uint8_t> Receive(const std::uint8_t* data, std::size_t size) {
-        buf_.insert(buf_.end(), data, data + size);
-        std::vector<Frame> frames;
-        buf_.erase(buf_.begin(), buf_.begin() + (std::ptrdiff_t)ParseFrames(buf_.data(), buf_.size(), frames));
-        if (buf_.size() > 8192) buf_.clear();  // garbage without an end marker
-        std::vector<std::uint8_t> out;
-        for (const Frame& f : frames) {
-            if (!NeedsAck(f)) continue;
-            std::vector<std::uint8_t> ack = Ack(f.seq);
-            out.insert(out.end(), ack.begin(), ack.end());
-            if (IsProtocolInfoReply(f)) ready_ = true;
-            else if (!done_ && ParseBattery(f, battery_)) done_ = true;
-        }
-        return out;
+    if (p[1] == kBatteryDual && p.size() >= 6) {
+        b.dual = true;
+        b.left = p[2] >= 1 ? Level(p[2]) : -1;
+        b.right = p[4] >= 1 ? Level(p[4]) : -1;
+        b.leftCharging = p[3] == 1;
+        b.rightCharging = p[5] == 1;
+        b.charging = b.leftCharging || b.rightCharging;
+        if (b.left >= 0 && b.right >= 0) b.level = b.left < b.right ? b.left : b.right;
+        else b.level = b.left >= 0 ? b.left : b.right;
+        return b.level >= 0;
     }
+    if (p[1] == kBatteryCase) {
+        b.caseLevel = p[2] >= 1 ? Level(p[2]) : -1;
+        return true;
+    }
+    return false;
+}
 
-    bool Done() const { return done_; }
-    const Battery& Result() const { return battery_; }
-    bool GotInfo() const { return ready_; }
-
-private:
-    std::vector<std::uint8_t> buf_;
-    Battery battery_;
-    std::uint64_t beganAt_ = 0, sentAt_ = 0;
-    int sent_ = 0;
-    std::uint8_t seq_ = 0;
-    bool ready_ = false;
-    bool done_ = false;
-};
-
-}  // namespace SonyHeadphones
+}  // namespace SonyMdr

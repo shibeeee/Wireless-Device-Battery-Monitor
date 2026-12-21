@@ -1,4 +1,5 @@
 #include "update_win.h"
+#include "packaged.h"
 #include "app_version.h"
 #include "update_apply.h"
 #include "update_signature.h"
@@ -39,6 +40,8 @@ std::atomic<bool> shuttingDown{false};
 std::atomic<unsigned> progress{0};
 std::wstring lastError;
 HANDLE applyProcess = nullptr;
+std::wstring applyInstaller;
+const wchar_t* startupMessage = nullptr;  // result of the update that started this instance, shown on the first tick
 
 void Cancel() { cancelled = true; }
 
@@ -187,19 +190,18 @@ void SaveKnown() {
 
 void ShowAvailable(HWND owner);
 
-void CleanOldDownloads() {
-    wchar_t temporary[32768];
-    DWORD length = GetTempPathW(ARRAYSIZE(temporary), temporary);
-    if (!length || length >= ARRAYSIZE(temporary)) return;
-    std::wstring root(temporary);
+// Removes this app's download folders (`prefix` + 32 hex digits) in `root` that are over a day old.
+void CleanDownloadsIn(const std::wstring& root, const std::wstring& prefix) {
+    if (root.empty()) return;
     WIN32_FIND_DATAW entry;
-    HANDLE search = FindFirstFileW((root + L"WirelessBattery-update-*").c_str(), &entry);
+    HANDLE search = FindFirstFileW((root + prefix + L"*").c_str(), &entry);
     if (search == INVALID_HANDLE_VALUE) return;
     do {
         std::wstring name(entry.cFileName);
-        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || name.size() != 55) continue;
+        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            name.size() != prefix.size() + 32 || name.compare(0, prefix.size(), prefix) != 0) continue;
         bool hex = true;
-        for (size_t i = 23; i < name.size(); ++i)
+        for (size_t i = prefix.size(); i < name.size(); ++i)
             hex &= (name[i] >= L'0' && name[i] <= L'9') || (name[i] >= L'a' && name[i] <= L'f');
         ULARGE_INTEGER written;
         written.LowPart = entry.ftLastWriteTime.dwLowDateTime;
@@ -213,9 +215,20 @@ void CleanOldDownloads() {
     } while (FindNextFileW(search, &entry));
     FindClose(search);
 }
+
+void CleanOldDownloads() {
+    auto root = DownloadRoot();
+    if (!root.empty()) CleanDownloadsIn(root + L"\\", L"");
+    // Version 1.1.0 downloaded to %TEMP%\WirelessBattery-update-<hex>; remove what it left behind.
+    wchar_t temporary[32768];
+    DWORD length = GetTempPathW(ARRAYSIZE(temporary), temporary);
+    if (length && length < ARRAYSIZE(temporary)) CleanDownloadsIn(temporary, L"WirelessBattery-update-");
+}
 }
 
 void Initialize() {
+    if (packaged::IsPackaged()) return;  // the Microsoft Store updates the packaged app
+    startupMessage = ReportFinishedUpdate(GetCommandLineW());
     CleanOldDownloads();
     started = GetTickCount64();
     DWORD enabled = 1, size = sizeof(enabled);
@@ -239,14 +252,23 @@ void Initialize() {
 }
 
 void Tick(HWND owner) {
-    if (dialogOpen || shuttingDown) return;
+    if (packaged::IsPackaged() || dialogOpen || shuttingDown) return;
+    if (startupMessage) {
+        const wchar_t* message = startupMessage;
+        startupMessage = nullptr;
+        ShowMessage(owner, message);
+        return;
+    }
     if (operation == Operation::Installing) {
         DWORD status = WaitForSingleObject(applyProcess, 0);
         if (status != WAIT_TIMEOUT) {
+            const wchar_t* message = status == WAIT_OBJECT_0 ? SetupExited(applyProcess, applyInstaller) : nullptr;
             CloseHandle(applyProcess);
             applyProcess = nullptr;
+            applyInstaller.clear();
             operation = Operation::Idle;
             if (status == WAIT_FAILED) lastError = L"Could not monitor the update installer.";
+            if (message) ShowMessage(owner, message);
         }
         return;
     }
@@ -282,7 +304,7 @@ void Shutdown() {
 
 bool Busy() { return dialogOpen || operation != Operation::Idle; }
 bool AutomaticEnabled() { return automatic && appversion::official; }
-bool Supported() { return appversion::official; }
+bool Supported() { return appversion::official && !packaged::IsPackaged(); }
 void ToggleAutomatic() {
     if (!appversion::official) return;
     automatic = !automatic;
@@ -311,6 +333,21 @@ void Activate(HWND owner) {
     StartCheck(true);
 }
 
+std::wstring DownloadRoot() {
+    wchar_t local[32768];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, ARRAYSIZE(local));
+    if (!n || n >= ARRAYSIZE(local)) return {};
+    std::wstring folder = std::wstring(local) + L"\\WirelessBattery";
+    for (const wchar_t* part : { L"", L"\\updates" }) {
+        folder += part;
+        if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return {};
+        DWORD attributes = GetFileAttributesW(folder.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
+    }
+    return folder;
+}
+
 std::wstring ExecutablePath() {
     std::vector<wchar_t> path(32768);
     DWORD n = GetModuleFileNameW(nullptr, path.data(), (DWORD)path.size());
@@ -332,12 +369,11 @@ std::wstring CanonicalDirectory(const std::wstring& directory) {
 }
 
 std::wstring NewDownloadDirectory() {
-    wchar_t temp[32768];
-    DWORD length = GetTempPathW(ARRAYSIZE(temp), temp);
-    if (!length || length >= ARRAYSIZE(temp)) return {};
+    std::wstring root = DownloadRoot();
+    if (root.empty()) return {};
     unsigned char bytes[16];
     if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return {};
-    std::wstring directory = std::wstring(temp) + L"WirelessBattery-update-";
+    std::wstring directory = root + L"\\";
     for (auto b : bytes) { directory += L"0123456789abcdef"[b >> 4]; directory += L"0123456789abcdef"[b & 15]; }
     return CreateDirectoryW(directory.c_str(), nullptr) ? directory : L"";
 }
@@ -516,15 +552,20 @@ void DownloadAndInstall(HWND owner) {
         return;
     }
     if (!StartApply(owner, downloaded.file, downloaded.release, &applyProcess)) DeleteFileW(downloaded.file.c_str());
-    else operation = Operation::Installing;
+    else { applyInstaller = downloaded.file; operation = Operation::Installing; }
 }
 
 void ShowAvailable(HWND owner) {
     if (Busy() || shuttingDown) return;
     Installation installed = FindInstallation(ExecutablePath());
+    // Scoop owns its app folder: installing over it would fight `scoop update`, so only point there.
+    bool scoop = ScoopInstall(ExecutablePath());
+    if (scoop) installed.valid = false;
     std::wstring content = TF(L"Installed version: {version}", { { L"version", appversion::wide } }) + L"\n" +
                            TF(L"Available version: {version}", { { L"version", Widen(known.tag) } });
-    if (!installed.valid)
+    if (scoop)
+        content += std::wstring(L"\n\n") + T(L"BatteryHub was installed with Scoop. To update, run: scoop update batteryhub");
+    else if (!installed.valid)
         content += std::wstring(L"\n\n") + T(L"This is a portable or unregistered copy. Download the portable ZIP from the release page.");
     TASKDIALOG_BUTTON buttons[3] = {
         { 100, T(L"Download and install") }, { 101, T(L"Release notes") }, { IDCANCEL, T(L"Later") }

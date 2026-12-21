@@ -8,7 +8,8 @@ Verified on hardware:
 - Pulsefire Haste 2 Core Wireless, dongle `03F0:0AB5`.
 - Pulsefire Haste 2 Wireless, dongle `03F0:0F98`, by uzumakiprime (PR #312). The level matched HyperX NGENUITY.
 
-The `03F0:0D97` dongle is expected to work the same way but is untested.
+- Pulsefire Haste 2 Wireless on its USB cable, `03F0:0D97` (issue #376, read by the reporter). The mouse
+  switches to this PID when the cable is plugged in.
 
 ## HID collection
 
@@ -33,6 +34,10 @@ unrelated reports (after a reconnect the dongle sends `44 xx`, `45 xx` and `FB x
 | `50 02` | `51 02 <percent> <charge> .. .. <mV low> <mV high>` | `percent` 0-100; `charge` 1 = charging, 2 = full on the charger; voltage in mV, little endian (0 on the Core) |
 
 - If the link reply is missing, the battery reply decides.
+- While the dongle wakes the mouse over the air it can answer `50 02` with an `FF ..` report and send no battery
+  reply until the query is repeated. The driver sends `50 02` up to 4 times.
+- On the cable (`0D97`) the mouse is always linked. It is listed under the dongle's key (`hyperx:0F98`), so the
+  history continues while it charges, and the `0F98` dongle is not polled while the cable is read.
 - If the link reports 0, no battery query is sent and the mouse is shown as switched off.
 - For a few seconds after the mouse powers on it reports about 40%. A reading within 6 s of the link coming up is
   ignored, and the tray keeps the last value.

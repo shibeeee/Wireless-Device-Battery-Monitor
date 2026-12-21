@@ -286,4 +286,19 @@ ReleaseResult ParseRelease(const std::string& json, const Version& current, Rele
     if (signatureMatches != 1) { out.signatureUrl.clear(); out.signatureSize = 0; }
     return ReleaseResult::Available;
 }
+
+bool ScoopInstall(const std::wstring& executable) {
+    // Split into folder names, lower-case, either slash.
+    std::vector<std::wstring> parts(1);
+    for (wchar_t c : executable) {
+        if (c == L'\\' || c == L'/') { parts.emplace_back(); continue; }
+        parts.back() += (c >= L'A' && c <= L'Z') ? (wchar_t)(c - L'A' + L'a') : c;
+    }
+    // <root>\apps\<app>\<version or current>\BatteryHub.exe, where <root> is "scoop" or the app is "batteryhub".
+    for (size_t i = 1; i + 3 < parts.size(); ++i) {
+        if (parts[i] != L"apps" || parts[i + 1].empty() || parts[i + 2].empty() || i + 4 != parts.size()) continue;
+        if (parts[i - 1] == L"scoop" || parts[i + 1] == L"batteryhub") return true;
+    }
+    return false;
+}
 }

@@ -20,19 +20,30 @@ powershell -ExecutionPolicy Bypass -File scripts\new-release-key.ps1
 
 ## Every release
 
-1. Push a version tag (`git tag v1.2.3 && git push origin v1.2.3`). CI builds the setup, the
-   portable zip and `SHA256SUMS.txt`, and publishes the release.
-2. Sign the checksum list:
+The repository has GitHub's immutable releases turned on: once a release is published, its files
+can't be changed or added. So CI only creates a **draft**, and everything is attached before publishing.
+
+1. Build and sign locally (Authenticode, with the Certum certificate through SimplySign Desktop):
 
    ```
-   powershell -ExecutionPolicy Bypass -File scripts\sign-release.ps1 -Version 1.2.3
+   build.bat 1.2.3 stable
+   powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 1.2.3 -SignCommand "signtool sign /fd sha256 /tr http://time.certum.pl /td sha256 /sha1 <certificate thumbprint> $f"
    ```
 
-   It downloads `SHA256SUMS.txt` from the release, shows it, asks you to confirm, asks for the key
-   password and writes `SHA256SUMS.txt.sig`. If you have the same files in `dist\` (a local build of
-   that version), it shows whether they match.
-3. Upload `SHA256SUMS.txt.sig` to the release (the script opens the edit page). From then on the app
-   offers **Download and install**. Before that it shows the update but only links to the release page.
+   This writes the signed setup, the portable zip and `SHA256SUMS.txt` to `dist\`.
+2. Push a version tag (`git tag v1.2.3 && git push origin v1.2.3`). CI builds and tests the same
+   commit and creates a draft release with its own, unsigned files.
+3. Replace them with the signed ones: `gh release upload v1.2.3 --clobber dist\BatteryHub-Setup-1.2.3.exe dist\BatteryHub-1.2.3-portable.zip dist\SHA256SUMS.txt`
+4. Sign the checksum list:
+
+   ```
+   powershell -ExecutionPolicy Bypass -File scripts\sign-release.ps1 -Version 1.2.3 -SumsFile dist\SHA256SUMS.txt
+   ```
+
+   It shows the list, asks you to confirm, asks for the key password and writes `SHA256SUMS.txt.sig`.
+   Upload it to the draft too (`gh release upload v1.2.3 SHA256SUMS.txt.sig`).
+5. Publish the draft. From then on the app offers **Download and install**, and the announce workflow
+   posts the release on Discord.
 
 Only sign a list for a release you published yourself. The signature says "these exact files are the
 release", so signing is the step where a malicious upload would be caught.

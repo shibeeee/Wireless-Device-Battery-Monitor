@@ -30,6 +30,9 @@ enum class ReleaseResult { Invalid, NoUpdate, Available };
 ReleaseResult ParseRelease(const std::string& json, const Version& current, ReleaseInfo& out);
 bool ValidDigest(const std::string& digest, std::string& hex);
 bool AllowedDownloadUrl(const std::wstring& url);
+// True when the executable runs from a Scoop app folder (...\scoop\apps\<app>\<version or current>\, or a custom
+// Scoop root's ...\apps\batteryhub\...\). Scoop owns those files, so the app tells the user to run `scoop update`.
+bool ScoopInstall(const std::wstring& executable);
 struct CheckSchedule {
     std::uint64_t lastAttempt = 0, nextAutomatic = 0, retryAfter = 0;
     bool Due(std::uint64_t now) const;

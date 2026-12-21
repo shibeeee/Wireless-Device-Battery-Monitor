@@ -57,6 +57,7 @@ static std::vector<DeviceStatus> Poll() {
         HidColl c;
         c.vid = 0x1532;
         c.pid = pid;
+        c.path = L"path" + Hex4(pid);
         c.caps.FeatureReportByteLength = 91;
         ctx.colls.push_back(c);
     }
@@ -98,6 +99,14 @@ int main() {
     out = Poll();
     CHECK(out.size() == 1 && out[0].key == key && !out[0].asleep && out[0].charging && out[0].percent == 55);
 
+    // Cable pulled while the mouse does not answer over the dongle yet: asleep, not gone.
+    const Sim cable = g_sims[0x00C0];
+    g_sims.erase(0x00C0);
+    out = Poll();
+    CHECK(out.size() == 1 && out[0].key == key && out[0].connected && out[0].asleep && !out[0].charging);
+    g_sims[0x00C0] = cable;
+    CHECK(Poll()[0].charging);
+
     // Cable pulled: the same entry again, no longer charging.
     g_sims.erase(0x00C0);
     dongle.online = true;
@@ -107,6 +116,11 @@ int main() {
 
     // No valid reply at all: nothing is made up.
     dongle.silent = true;
+    CHECK(Poll().empty());
+    // Dongle unplugged: reported as gone.
+    g_sims.clear();
+    out = Poll();
+    CHECK(out.size() == 1 && out[0].key == key && !out[0].connected && out[0].percent == -1);
     CHECK(Poll().empty());
     std::puts("razer_viper_v3_pro_test: ok");
     return 0;

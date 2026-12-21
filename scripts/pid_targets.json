@@ -1,0 +1,51 @@
+{
+    "_about": "Rules for the device-request bot (scripts/device_request.py). See docs/device-bot.md.",
+    "wildcard_vendors": {
+        "046D": "Logitech", "1532": "Razer", "1038": "SteelSeries", "1B1C": "Corsair", "03F0": "HyperX",
+        "0951": "HyperX", "0B0E": "Jabra", "3434": "Keychron", "24AE": "Rapoo", "2DC8": "8BitDo",
+        "373E": "LAMZU", "37B0": "LAMZU", "3554": "Kysona", "373B": "Kysona", "3770": "Kysona",
+        "33E4": "Kysona", "3710": "Kysona", "35BB": "Kysona", "3151": "AJAZZ", "249A": "AJAZZ",
+        "248A": "AJAZZ", "5253": "MCHOSE", "04A5": "ZOWIE"
+    },
+    "targets": {
+        "sonix": {
+            "label": "SONiX keyboard dongle",
+            "driver_file": "src/drivers/sonix.cpp",
+            "table": "kDongles",
+            "entry": "{{ 0x{vid}, 0x{pid}, -1 }},  // {name} (issue #{issue}, hardware untested)",
+            "layout": [
+                { "page": "FF60", "usage": "0061", "in": 33, "out": 33, "feat": 0 }
+            ],
+            "_why_require": "FF60:0061 with 33-byte reports is also QMK's raw HID channel, which every QMK keyboard has. Only a vendor that already ships a SONiX dongle in the table counts.",
+            "require_any": ["vendor_in_table"],
+            "product_hints": ["2.4G Dongle", "2.4G Receiver", "2.4GHz"],
+            "test": {
+                "file": "tests/sonix_driver_test.cpp",
+                "list_marker": "for (auto id : {",
+                "entry": "{{0x{vid}, 0x{pid}}}",
+                "count_regex": "(\\d+)( receiver IDs)"
+            },
+            "readme": {
+                "row_prefix": "| **Additional SONiX receivers",
+                "insert_before": " | Same battery-only",
+                "entry": "; {name} (`{vid}:{pid}`)"
+            }
+        },
+        "aula": {
+            "label": "AULA / MCHOSE / Redragon keyboard receiver (BY protocol)",
+            "driver_file": "src/drivers/aula.cpp",
+            "table": "kReceivers",
+            "entry": "{{ 0x{vid}, 0x{pid} }}",
+            "layout": [
+                { "page": ["FF02", "FF04"], "usage": "0002", "in": ">=20", "out": ">=20" }
+            ],
+            "require_any": ["vendor_in_table", "product_hint"],
+            "product_hints": ["2.4G Wireless Receiver", "MCHOSE 2.4G Wireless"],
+            "readme": {
+                "row_prefix": "| **AULA / MCHOSE / Redragon keyboards**",
+                "insert_before": "; MCHOSE K87 on the",
+                "entry": "; {name} on the `{vid}:{pid}` receiver (untested)"
+            }
+        }
+    }
+}

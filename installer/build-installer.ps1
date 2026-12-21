@@ -1,6 +1,9 @@
 # Builds dist\BatteryHub-Setup-<version>.exe and dist\BatteryHub-<version>-portable.zip.
 # Needs: BatteryHub.exe already built (make / build.bat) and Inno Setup 6 or 7 installed.
-param([string]$Version = "1.0.0")
+# Optional Authenticode signing: -SignCommand is a signing command line with $f where the file goes, e.g.
+#   -SignCommand 'signtool sign /fd sha256 /tr http://time.certum.pl /td sha256 /a $f'
+# It signs BatteryHub.exe, the setup and its uninstaller. Without it nothing is signed (as before).
+param([string]$Version = "1.0.0", [string]$SignCommand = "")
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
@@ -23,13 +26,21 @@ if ((Get-FileHash $hscExe -Algorithm SHA256).Hash -ne $hscSha256) {
 
 if (-not (Test-Path (Join-Path $root "BatteryHub.exe"))) { throw "Build BatteryHub.exe first (make or build.bat)." }
 
+if ($SignCommand) {
+    if ($SignCommand -notmatch '\$f') { throw "-SignCommand needs `$f where the file name goes." }
+    & cmd.exe /c ($SignCommand -replace '\$f', ('"' + (Join-Path $root 'BatteryHub.exe') + '"'))
+    if ($LASTEXITCODE -ne 0) { throw "Signing BatteryHub.exe failed." }
+}
+
 $iscc = foreach ($v in 7, 6) {
     foreach ($base in ${env:ProgramFiles(x86)}, $env:ProgramFiles, "$env:LOCALAPPDATA\Programs") { "$base\Inno Setup $v\ISCC.exe" }
 }
 $iscc = $iscc | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source }
 if (-not $iscc) { throw "Inno Setup not found (https://jrsoftware.org/isdl.php)." }
-& $iscc "/DAppVersion=$Version" (Join-Path $PSScriptRoot "BatteryHub.iss")
+$isccArgs = @("/DAppVersion=$Version")
+if ($SignCommand) { $isccArgs += "/DSign", "/Ssign=$SignCommand" }
+& $iscc @isccArgs (Join-Path $PSScriptRoot "BatteryHub.iss")
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed." }
 
 # Portable zip: same files, no installer.

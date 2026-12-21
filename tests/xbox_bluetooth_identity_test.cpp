@@ -15,6 +15,7 @@ DeviceStatus Bt(const std::wstring& containerId, const std::wstring& name, int l
     status.via = L"Bluetooth";
     status.kind = DeviceKind::Gamepad;
     status.percent = level;
+    status.btContainer = containerId;
     return status;
 }
 
@@ -80,14 +81,52 @@ int main() {
     assert(AddIfDistinct(vendor, Bt(L"{CCCCCCCC}", L"Other wireless keyboard", 95)));
     assert(vendor.size() == 2);
 
+    // A headset on its USB cable (vendor driver) that the user renamed in Windows' Bluetooth settings:
+    // the model name plus " - owner". Case differences are ignored too.
+    std::vector<DeviceStatus> renamed;
+    DeviceStatus cable = Bt(L"x", L"Jabra Evolve3 85", 96);
+    cable.key = L"jabra:253F";
+    cable.via = L"USB cable";
+    renamed.push_back(cable);
+    assert(!AddIfDistinct(renamed, Bt(L"{DDDDDDDD}", L"Jabra Evolve3 85 - Office", 49)));
+    assert(!AddIfDistinct(renamed, Bt(L"{EEEEEEEE}", L"JABRA EVOLVE3 85", 49)));
+    // Only " - " marks a rename: another model sharing the start of the name is a different device.
+    assert(AddIfDistinct(renamed, Bt(L"{FFFFFFFF}", L"Jabra Evolve3 85 Pro", 60)));
+    assert(AddIfDistinct(renamed, Bt(L"{12121212}", L"Jabra Evolve3", 60)));
+    // A Bluetooth entry never hides another Bluetooth entry by name, renamed or not.
+    assert(AddIfDistinct(renamed, Bt(L"{34343434}", L"Jabra Evolve3 85 Pro - Office", 60)));
+    assert(renamed.size() == 4);
+
     // Physical identity is stronger than a display name, even across sources.
     std::vector<DeviceStatus> colliding;
     existing.key = L"bt:{CCCCCCCC}";
     existing.name = L"Some other name";
     existing.via = L"HID";
+    existing.btContainer = L"{CCCCCCCC}";
     colliding.push_back(existing);
     assert(!AddIfDistinct(colliding, Bt(L"{CCCCCCCC}", L"Xbox Wireless Controller", 95)));
     assert(colliding.size() == 1);
 
-    std::puts("Xbox Bluetooth identity regression tests passed (two controllers, same ID, vendor fallback, JBL).");
+    // Logi POP Mouse: HID++ and Windows use different names and keys. The shared physical
+    // container must still deduplicate them.
+    DeviceStatus logi;
+    logi.key = L"logi:unit:TESTUNIT";
+    logi.name = L"Logitech Logi POP Mouse";
+    logi.via = L"USB / Bluetooth";
+    logi.kind = DeviceKind::Mouse;
+    logi.btContainer = L"{12345678-1234-5678-90AB-CDEF12345678}";
+    auto popBluetooth = Bt(logi.btContainer, L"Logi POP Mouse", 90);
+    popBluetooth.kind = DeviceKind::Mouse;
+    std::vector<DeviceStatus> logitech{ logi };
+    assert(!AddIfDistinct(logitech, popBluetooth));
+
+    // Two identical POP Mouse units are distinct physical devices and must both remain visible.
+    auto secondPop = Bt(L"{87654321-4321-8765-BA09-FEDC87654321}", L"Logi POP Mouse", 80);
+    secondPop.kind = DeviceKind::Mouse;
+    std::vector<DeviceStatus> twoMice;
+    assert(AddIfDistinct(twoMice, popBluetooth));
+    assert(AddIfDistinct(twoMice, secondPop));
+    assert(twoMice.size() == 2 && twoMice[0].key != twoMice[1].key);
+
+    std::puts("Bluetooth identity regression tests passed (Xbox, Logitech, vendor fallback, renamed headset, JBL).");
 }

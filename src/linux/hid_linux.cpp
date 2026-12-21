@@ -45,7 +45,11 @@ void FinalizeCollection(ReportInfo& r, const ReportBits& bits, bool hasIds) {
         (void)id;
         r.in = std::max(r.in, (arr[0] + 7) / 8 + (hasIds ? 1 : 0));
         r.out = std::max(r.out, (arr[1] + 7) / 8 + (hasIds ? 1 : 0));
-        r.feat = std::max(r.feat, (arr[2] + 7) / 8 + (hasIds ? 1 : 0));
+        // hidraw feature ioctls always include a report-number byte,
+        // even for unnumbered reports (report ID 0).
+        // Collections without feature data must keep featLen() == 0.
+        if (arr[2] > 0)
+            r.feat = std::max(r.feat, (arr[2] + 7) / 8 + 1);
     }
 }
 
@@ -251,12 +255,29 @@ int HidDev::Read(std::vector<BYTE>& buf, int timeoutMs) {
     struct pollfd pfd{ fd_, POLLIN, 0 };
     int pr = ::poll(&pfd, 1, timeoutMs > 0 ? timeoutMs : 0);
     if (pr <= 0 || !(pfd.revents & POLLIN)) return -1;
-    std::vector<BYTE> tmp(c_.inLen(), 0);
+    // hidraw keeps one report queue per device node, and the HID++ short (7-byte) and long
+    // (20-byte) collections of a device are usually two descriptors of the same node. Whichever
+    // handle polls first consumes the whole report, so a long reply picked up through the short
+    // collection was truncated to the collection's own length and the rest of its payload lost
+    // (unit ids and other multi-byte identity fields never survived). Read with a buffer that can
+    // hold the largest report any collection of this node can deliver.
+    std::vector<BYTE> tmp(std::max<size_t>(c_.inLen(), 64), 0);
     ssize_t got = ::read(fd_, tmp.data(), tmp.size());
     if (got <= 0) return -1;
     size_t off = tmp[0] == 0 ? 1 : 0;
     buf.assign(tmp.begin() + off, tmp.begin() + got);
     return (int)buf.size();
+}
+
+// hidraw queues input reports while the device is open, so a reply that arrives right after the
+// write is not lost: write first, then read.
+int HidDev::WriteAndRead(const std::vector<BYTE>& data, std::vector<BYTE>& buf, int timeoutMs,
+                         bool* writeSucceeded) {
+    if (writeSucceeded) *writeSucceeded = false;
+    if (!ok() || !c_.inLen() || !c_.outLen() || data.empty() || timeoutMs <= 0) return -1;
+    if (!Write(data, timeoutMs)) return -1;
+    if (writeSucceeded) *writeSucceeded = true;
+    return Read(buf, timeoutMs);
 }
 
 int HidDev::SetOutputAndRead(const std::vector<BYTE>& data, std::vector<BYTE>& buf, int timeoutMs) {

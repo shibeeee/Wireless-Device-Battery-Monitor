@@ -1,0 +1,20 @@
+name: Device support request
+description: Ask for a wireless device that BatteryHub does not read yet
+title: "Device support request"
+labels: ["device-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        1. In the app: tray menu -> "No battery info" -> click your device. The info is copied and this page opens.
+        2. Click the box below and press **Ctrl+V**.
+        3. Press **Submit new issue**.
+  - type: textarea
+    id: info
+    attributes:
+      label: Device info
+      description: Paste here with Ctrl+V. Do not type anything by hand.
+      placeholder: "Device: ...\nType: ...\nIDs 0000:0000\nHID: ..."
+      render: text
+    validations:
+      required: true

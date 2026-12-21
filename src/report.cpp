@@ -1,5 +1,9 @@
 // "Request support for a device" window and the extra `--dump` sections. See report.h.
 //
+// The same window also hosts the "Report a bug" form (g_bug): what happened, an optional device from the app's
+// own list, optional steps, and, when "include diagnostic info" is ticked, the app version, Windows build and
+// the device list (names, connection, vendor id, level). It posts to the same endpoint with "type":"bug".
+//
 // Privacy: the only network call in the app is the POST in SendRequest, made when the user clicks Send.
 // What is sent is shown word for word in the window first: the device name, its type, the user's optional
 // name and notes, and a short technical summary (vendor/product id, HID usage pages and report sizes, USB
@@ -17,15 +21,18 @@
 #include <set>
 #include <vector>
 
+#include "app_version.h"
 #include "devices.h"
 #include "hid.h"
 #include "i18n.h"
+#include "memory_trim.h"
 
 namespace {
 
 const wchar_t kApiHost[] = L"krisgfx.com";
 const wchar_t kApiPath[] = L"/tools/api/requests";
 const wchar_t kRequestedPage[] = L"krisgfx.com/tools/#requested";
+const wchar_t kDiscord[] = L"discord.gg/ZgDDUPP8ye";
 
 const DEVPROPKEY kBusReportedDesc = { { 0x540B947E, 0x8B40, 0x45BC, { 0xA8, 0xA2, 0x6A, 0x0B, 0x89, 0x4C, 0xBD, 0xA2 } }, 4 };
 const DEVPROPKEY kBtBattery = { { 0x104EA319, 0x6EE2, 0x4701, { 0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5 } }, 2 };
@@ -242,7 +249,8 @@ std::wstring WindowsBuild() {
 
 // The short technical summary that goes into the request's notes (the API allows 500 characters).
 std::wstring TechSummary(const Candidate* c) {
-    std::wstring s = L"[Sent from the BatteryHub app, Windows build " + WindowsBuild() + L"] ";
+    std::wstring s = std::wstring(L"[Sent from the BatteryHub app ") + appversion::wide + (appversion::official ? L"" : L" (dev build)") +
+                    L", Windows build " + WindowsBuild() + L"] ";
     if (!c) return s + L"Device not in the app's list.";
     wchar_t ids[16];
     swprintf(ids, 16, L"%04X:%04X", c->vid, c->pid);
@@ -362,8 +370,27 @@ std::wstring JsonError(const std::string& reply) {
 struct SendResult {
     int status = 0;
     bool repeat = false;
-    std::wstring error;  // the site's own sentence for a 400
+    std::wstring error;  // the site's own sentence, if it sent one
+    bool bug = false;
 };
+
+struct BugReport {
+    std::wstring summary, device, steps, diagnostics;
+};
+
+std::string BugJson(const BugReport& b) {
+    std::string j = "{\"type\":\"bug\",\"summary\":" + JsonString(b.summary);
+    if (!b.device.empty()) j += ",\"device\":" + JsonString(b.device);
+    if (!b.steps.empty()) j += ",\"steps\":" + JsonString(b.steps);
+    if (!b.diagnostics.empty()) j += ",\"diagnostics\":" + JsonString(b.diagnostics);
+    return j + "}";
+}
+
+SendResult SendBug(const BugReport& b) {
+    std::string reply;
+    int status = Post(BugJson(b), reply);
+    return { status, false, JsonError(reply), true };
+}
 
 SendResult SendRequest(Request req) {
     std::string reply;
@@ -377,19 +404,32 @@ SendResult SendRequest(Request req) {
 }
 
 std::wstring ResultMessage(const SendResult& r) {
+    if (r.bug && (r.status == 200 || r.status == 201)) return T(L"Thank you! Your bug report was sent.");
+    if (r.bug && r.status != 400 && r.status != 429 && r.status != 0) {
+        std::wstring reason = r.error.empty() ? TF(L"error {code}", { { L"code", std::to_wstring(r.status) } }) : r.error;
+        return TF(L"Your bug report was not saved ({reason}). Please try again later, or use \"Copy full report\" and post it on our Discord ({discord}).",
+                  { { L"reason", reason }, { L"discord", kDiscord } });
+    }
     if (r.status == 201 || (r.status == 200 && !r.repeat))
         return TF(L"Thank you! Your request was sent. You can follow it at {page}.", { { L"page", kRequestedPage } });
     if (r.status == 200) return T(L"You already sent this device in the last 24 hours, so it's on the list. Thank you!");
     if (r.status == 400)
         return TF(L"The request was not accepted: {reason}", { { L"reason", r.error.empty() ? std::wstring(T(L"please check the fields.")) : r.error } });
     if (r.status == 429) return T(L"Too many requests from your network. Please try again in an hour.");
-    if (r.status == 0) return T(L"Couldn't reach krisgfx.com. Check your connection, or use \"Copy full report\" and post it on GitHub.");
-    return TF(L"The site answered with an error ({code}). Please try again later.", { { L"code", std::to_wstring(r.status) } });
+    if (r.status == 0)
+        return TF(L"Couldn't reach krisgfx.com. Check your connection, or use \"Copy full report\" and post it on our Discord ({discord}).",
+                  { { L"discord", kDiscord } });
+    // Anything else (409 "list is full", 500, 503...) means the request was not saved: say so plainly, show the
+    // site's own reason when it gave one, and point to a way that still reaches us.
+    std::wstring reason = r.error.empty() ? TF(L"error {code}", { { L"code", std::to_wstring(r.status) } }) : r.error;
+    return TF(L"Your request was not saved ({reason}). Please try again later, or use \"Copy full report\" and post it on our Discord ({discord}).",
+              { { L"reason", reason }, { L"discord", kDiscord } });
 }
 
 // ---- window ---------------------------------------------------------------------------------------
 
-enum : int { IDC_DEVICE = 101, IDC_MODEL, IDC_TYPE, IDC_NAME, IDC_NOTES, IDC_PREVIEW, IDC_COPY, IDC_SEND, IDC_STATUS };
+enum : int { IDC_DEVICE = 101, IDC_MODEL, IDC_TYPE, IDC_NAME, IDC_NOTES, IDC_PREVIEW, IDC_COPY, IDC_SEND, IDC_STATUS,
+             IDC_SUMMARY, IDC_STEPS, IDC_DIAG };
 constexpr UINT WM_CANDIDATES = WM_APP + 20, WM_SENT = WM_APP + 21, WM_FULLREPORT = WM_APP + 22;
 const wchar_t* const kTypes[] = { L"mouse", L"keyboard", L"headset", L"controller", L"other" };
 const wchar_t kClass[] = L"WirelessBatteryReport";
@@ -398,6 +438,10 @@ HWND g_wnd;
 HFONT g_font;
 std::vector<Candidate> g_cands;
 bool g_scanned = false, g_sending = false, g_quitOnClose = false;
+// Bug form: the devices the app listed when it was opened (the combo box lists them after "not about one device").
+bool g_bug = false;
+std::vector<DeviceStatus> g_bugDevices;
+std::vector<std::wstring> g_bugUnsupported;
 
 std::wstring Text(int id) {
     HWND h = GetDlgItem(g_wnd, id);
@@ -425,12 +469,98 @@ Request CurrentRequest() {
     r.type = kTypes[t >= 0 && t < 5 ? t : 4];
     std::wstring notes = Text(IDC_NOTES);
     std::wstring tech = TechSummary(Selected());
+    // Shorten the user's note rather than the summary, so the app version and IDs always arrive.
+    if (!notes.empty() && notes.size() + 1 + tech.size() > 500)
+        notes = tech.size() + 4 < 500 ? notes.substr(0, 500 - 4 - tech.size()) + L"..." : L"";
     r.notes = notes.empty() ? tech : notes + L"\n" + tech;
     if (r.notes.size() > 500) r.notes = r.notes.substr(0, 497) + L"...";
     return r;
 }
 
+// ---- bug form -------------------------------------------------------------------------------------
+
+// One line per device for the diagnostic info: the name the device reports (never the user's own alias), how it
+// is connected, its vendor id and what the app reads now. No serial numbers, paths or addresses.
+// Bluetooth names are often "Alex's AirPods Pro": drop the owner part so no name is sent that the user didn't type.
+std::wstring StripOwner(const std::wstring& name) {
+    for (const wchar_t* mark : { L"'s ", L"’s " }) {
+        size_t at = name.find(mark);
+        if (at != std::wstring::npos && at > 0 && at < 40 && at + 3 < name.size()) return name.substr(at + 3);
+    }
+    return name;
+}
+
+std::wstring BugDeviceLine(const DeviceStatus& d) {
+    std::wstring s = StripOwner(d.name);
+    std::wstring tags = d.via;
+    if (d.vid) {
+        wchar_t vid[16];
+        swprintf(vid, 16, L"VID %04X", d.vid);
+        tags += (tags.empty() ? L"" : L", ") + std::wstring(vid);
+    }
+    if (!tags.empty()) s += L" [" + tags + L"]";
+    if (d.percent >= 0) s += L" " + std::to_wstring(d.percent) + L"%";
+    else if (!d.levelText.empty()) s += L" " + d.levelText;
+    else s += L" no level";
+    if (d.charging) s += L" charging";
+    if (d.asleep) s += L" asleep";
+    if (!d.connected) s += L" off";
+    return s;
+}
+
+std::wstring BugDiagnostics() {
+    std::wstring s = std::wstring(L"[Sent from the BatteryHub app ") + appversion::wide + (appversion::official ? L"" : L" (dev build)") +
+                     L", Windows build " + WindowsBuild() + L"] Devices:";
+    if (g_bugDevices.empty()) s += L" none.";
+    for (size_t i = 0; i < g_bugDevices.size(); i++) s += (i ? L"; " : L" ") + BugDeviceLine(g_bugDevices[i]);
+    if (!g_bugUnsupported.empty()) {
+        s += L". Without battery info:";
+        for (size_t i = 0; i < g_bugUnsupported.size(); i++) s += (i ? L"; " : L" ") + StripOwner(g_bugUnsupported[i]);
+    }
+    if (s.size() > 2000) s = s.substr(0, 1997) + L"...";
+    return s;
+}
+
+// Index 0 is "not about one device"; then the app's devices, then the ones without battery info.
+std::wstring BugDeviceName() {
+    int i = (int)SendDlgItemMessageW(g_wnd, IDC_DEVICE, CB_GETCURSEL, 0, 0) - 1;
+    if (i >= 0 && i < (int)g_bugDevices.size()) return StripOwner(g_bugDevices[i].name);
+    i -= (int)g_bugDevices.size();
+    if (i >= 0 && i < (int)g_bugUnsupported.size()) return StripOwner(g_bugUnsupported[i]);
+    return L"";
+}
+
+BugReport CurrentBug() {
+    BugReport b;
+    b.summary = Text(IDC_SUMMARY).substr(0, 1000);
+    b.device = BugDeviceName().substr(0, 120);
+    b.steps = Text(IDC_STEPS).substr(0, 1000);
+    if (IsDlgButtonChecked(g_wnd, IDC_DIAG) == BST_CHECKED) b.diagnostics = BugDiagnostics();
+    return b;
+}
+
+std::wstring Crlf(const std::wstring& s) {
+    std::wstring out;
+    for (wchar_t ch : s) {
+        if (ch == L'\r') continue;
+        out += ch == L'\n' ? std::wstring(L"\r\n") : std::wstring(1, ch);
+    }
+    return out;
+}
+
+void UpdateBugPreview() {
+    BugReport b = CurrentBug();
+    std::wstring none = T(L"(not sent)");
+    std::wstring p = std::wstring(T(L"What happened")) + L": " + (b.summary.empty() ? std::wstring(T(L"(describe the problem)")) : Crlf(b.summary)) +
+                     L"\r\n" + T(L"Device") + L": " + (b.device.empty() ? none : b.device) + L"\r\n" + T(L"Steps") + L": " +
+                     (b.steps.empty() ? none : Crlf(b.steps)) + L"\r\n" + T(L"Diagnostic info") + L": " +
+                     (b.diagnostics.empty() ? none : b.diagnostics);
+    SetDlgItemTextW(g_wnd, IDC_PREVIEW, p.c_str());
+    EnableWindow(GetDlgItem(g_wnd, IDC_SEND), !g_sending && b.summary.size() >= 5);
+}
+
 void UpdatePreview() {
+    if (g_bug) return UpdateBugPreview();
     Request r = CurrentRequest();
     std::wstring p = std::wstring(T(L"Device")) + L": " + (r.model.empty() ? std::wstring(T(L"(type the device name)")) : r.model) +
                      L"\r\n" + T(L"Type") + L": " + T(r.type) + L"\r\n" + T(L"Your name") + L": " +
@@ -483,8 +613,44 @@ void MakeFont() {
     g_font = CreateFontIndirectW(&ncm.lfMessageFont);
 }
 
+constexpr int kBugHeight = 548, kRequestHeight = 576;  // client heights at 96 DPI
+
+void CreateBugControls() {
+    const int L = 16, W = 428;
+    Add(L"STATIC",
+        T(L"Something not working right? Tell us what happened. Nothing personal is sent unless you type it, and you see "
+          L"exactly what is sent below."),
+        0, -1, L, 12, W, 40);
+    Add(L"STATIC", T(L"What happened?"), 0, -1, L, 58, W, 18);
+    HWND summary = Add(WC_EDITW, L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP, IDC_SUMMARY, L, 76, W, 64,
+                       WS_EX_CLIENTEDGE);
+    SendMessageW(summary, EM_LIMITTEXT, 1000, 0);
+    Add(L"STATIC", T(L"Which device? (optional)"), 0, -1, L, 148, W, 18);
+    HWND dev = Add(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_DEVICE, L, 166, W, 300);
+    SendMessageW(dev, CB_ADDSTRING, 0, (LPARAM)T(L"Not about one device"));
+    for (const auto& d : g_bugDevices) SendMessageW(dev, CB_ADDSTRING, 0, (LPARAM)d.name.c_str());
+    for (const auto& n : g_bugUnsupported)
+        SendMessageW(dev, CB_ADDSTRING, 0, (LPARAM)(n + L"  (" + T(L"no battery info") + L")").c_str());
+    SendMessageW(dev, CB_SETCURSEL, 0, 0);
+    Add(L"STATIC", T(L"Steps to make it happen again (optional)"), 0, -1, L, 198, W, 18);
+    HWND steps = Add(WC_EDITW, L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP, IDC_STEPS, L, 216, W, 50,
+                     WS_EX_CLIENTEDGE);
+    SendMessageW(steps, EM_LIMITTEXT, 1000, 0);
+    Add(WC_BUTTONW, T(L"Include diagnostic info (app version, Windows build, device list)"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_DIAG, L,
+        274, W, 22);
+    CheckDlgButton(g_wnd, IDC_DIAG, BST_CHECKED);
+    Add(L"STATIC", T(L"This is exactly what will be sent:"), 0, -1, L, 304, W, 18);
+    Add(WC_EDITW, L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_TABSTOP, IDC_PREVIEW, L, 322, W, 130, WS_EX_CLIENTEDGE);
+    Add(L"STATIC", T(L"Describe the problem, then click Send."), 0, IDC_STATUS, L, 460, W, 36);
+    Add(WC_BUTTONW, T(L"Copy full report"), WS_TABSTOP, IDC_COPY, L, 504, 226, 28);
+    Add(WC_BUTTONW, T(L"Send"), BS_DEFPUSHBUTTON | WS_TABSTOP, IDC_SEND, L + W - 186, 504, 90, 28);
+    Add(WC_BUTTONW, T(L"Close"), WS_TABSTOP, IDCANCEL, L + W - 90, 504, 90, 28);
+    UpdatePreview();
+}
+
 void CreateControls() {
     MakeFont();
+    if (g_bug) return CreateBugControls();
     const int L = 16, W = 428;
     Add(L"STATIC",
         T(L"Is one of your devices not shown? Pick it below and send it to us. It goes on the public request list at "
@@ -539,6 +705,17 @@ DWORD WINAPI SendThread(LPVOID p) {
     return 0;
 }
 
+struct BugJob {
+    HWND wnd;
+    BugReport bug;
+};
+
+DWORD WINAPI BugThread(LPVOID p) {
+    std::unique_ptr<BugJob> job((BugJob*)p);
+    PostOrDelete(job->wnd, WM_SENT, new SendResult(SendBug(job->bug)));
+    return 0;
+}
+
 struct ReportJob {
     HWND wnd;
     std::wstring header;
@@ -581,7 +758,7 @@ bool LightTheme(const wchar_t* value) {
 void ApplyTheme(HWND h) {
     bool lightApps = LightTheme(L"AppsUseLightTheme"), lightTaskbar = LightTheme(L"SystemUsesLightTheme");
     using SetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
+    if (HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         if (auto fn = (SetAttrFn)GetProcAddress(dwm, "DwmSetWindowAttribute")) {
             BOOL dark = !lightApps;
             fn(h, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
@@ -605,7 +782,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_wnd = h;
             ApplyTheme(h);
             CreateControls();
-            StartThread(ScanThread, h);
+            if (!g_bug) StartThread(ScanThread, h);
             return 0;
         case WM_CANDIDATES: {
             std::unique_ptr<std::vector<Candidate>> v((std::vector<Candidate>*)lp);
@@ -631,21 +808,35 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             int id = LOWORD(wp), code = HIWORD(wp);
             if (id == IDCANCEL) { DestroyWindow(h); return 0; }
+            if (id == IDC_DEVICE && code == CBN_SELCHANGE && g_bug) { UpdatePreview(); return 0; }
             if (id == IDC_DEVICE && code == CBN_SELCHANGE && g_scanned) { OnDeviceChanged(); return 0; }
-            if ((id == IDC_MODEL || id == IDC_NAME || id == IDC_NOTES) && code == EN_CHANGE) { UpdatePreview(); return 0; }
+            if ((id == IDC_MODEL || id == IDC_NAME || id == IDC_NOTES || id == IDC_SUMMARY || id == IDC_STEPS) && code == EN_CHANGE) {
+                UpdatePreview();
+                return 0;
+            }
             if (id == IDC_TYPE && code == CBN_SELCHANGE) { UpdatePreview(); return 0; }
+            if (id == IDC_DIAG && code == BN_CLICKED) { UpdatePreview(); return 0; }
             if ((id == IDC_SEND || id == IDOK) && IsWindowEnabled(GetDlgItem(h, IDC_SEND))) {
                 g_sending = true;
                 EnableWindow(GetDlgItem(h, IDC_SEND), FALSE);
                 SetStatus(T(L"Sending..."));
-                StartThread(SendThread, new SendJob{ h, CurrentRequest() });
+                if (g_bug) StartThread(BugThread, new BugJob{ h, CurrentBug() });
+                else StartThread(SendThread, new SendJob{ h, CurrentRequest() });
                 return 0;
             }
             if (id == IDC_COPY) {
                 EnableWindow(GetDlgItem(h, IDC_COPY), FALSE);
                 SetStatus(T(L"Collecting the full report (this takes about 10 seconds)..."));
-                const Candidate* c = Selected();
-                std::wstring header = L"BatteryHub device report\nWindows build " + WindowsBuild() + L"\n";
+                const Candidate* c = g_bug ? nullptr : Selected();
+                std::wstring header = std::wstring(g_bug ? L"BatteryHub bug report\n" : L"BatteryHub device report\n") + L"App version " +
+                                      appversion::wide + L"\nWindows build " + WindowsBuild() + L"\n";
+                if (g_bug) {
+                    BugReport b = CurrentBug();
+                    header += L"What happened: " + b.summary + L"\n";
+                    if (!b.device.empty()) header += L"Device: " + b.device + L"\n";
+                    if (!b.steps.empty()) header += L"Steps: " + b.steps + L"\n";
+                    header += L"Devices: " + BugDiagnostics() + L"\n";
+                }
                 if (c) {
                     wchar_t ids[16];
                     swprintf(ids, 16, L"%04X:%04X", c->vid, c->pid);
@@ -662,24 +853,30 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             g_wnd = nullptr;
             g_cands.clear();
+            g_bugDevices.clear();
+            g_bugUnsupported.clear();
             g_scanned = g_sending = false;
             if (g_font) { DeleteObject(g_font); g_font = nullptr; }
             if (g_quitOnClose) PostQuitMessage(0);  // opened with --report: the process ends with the window
+            else memory_trim::Soon();
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-}  // namespace
-
-namespace report {
-
-void Show(HINSTANCE inst, HWND owner) {
-    if (g_wnd) {
+void Open(HINSTANCE inst, HWND owner, bool bug, std::vector<DeviceStatus> devices, std::vector<std::wstring> unsupported) {
+    if (g_wnd && g_bug == bug) {
         ShowWindow(g_wnd, SW_RESTORE);
         SetForegroundWindow(g_wnd);
         return;
     }
+    if (g_wnd) {  // open with the other form: replace the window without ending the message loop
+        g_quitOnClose = false;
+        DestroyWindow(g_wnd);
+    }
+    g_bug = bug;
+    g_bugDevices = std::move(devices);
+    g_bugUnsupported = std::move(unsupported);
     static bool registered = false;
     if (!registered) {
         INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES };
@@ -700,22 +897,32 @@ void Show(HINSTANCE inst, HWND owner) {
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
     UINT dpiX = 96, dpiY = 96;
     using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    if (HMODULE shcore = LoadLibraryW(L"shcore.dll")) {
+    if (HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         if (auto fn = (GetDpiForMonitorFn)GetProcAddress(shcore, "GetDpiForMonitor")) fn(mon, 0, &dpiX, &dpiY);
     }
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, MulDiv(460, dpiX, 96), MulDiv(576, dpiX, 96) };
+    RECT rc{ 0, 0, MulDiv(460, dpiX, 96), MulDiv(bug ? kBugHeight : kRequestHeight, dpiX, 96) };
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpiX);
     MONITORINFO mi{ sizeof(mi) };
     GetMonitorInfoW(mon, &mi);
     int w = rc.right - rc.left, hgt = rc.bottom - rc.top;
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - hgt) / 2;
-    HWND h = CreateWindowExW(i18n::Rtl() ? WS_EX_LAYOUTRTL : 0, kClass, (std::wstring(L"BatteryHub: ") + T(L"request support for a device")).c_str(), style, x, y, w, hgt, nullptr, nullptr, inst,
-                             nullptr);
+    std::wstring title = std::wstring(L"BatteryHub: ") + (bug ? T(L"report a bug") : T(L"request support for a device"));
+    HWND h = CreateWindowExW(i18n::Rtl() ? WS_EX_LAYOUTRTL : 0, kClass, title.c_str(), style, x, y, w, hgt, nullptr, nullptr, inst, nullptr);
     g_quitOnClose = owner == nullptr;
     if (!h) return;
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
+}
+
+}  // namespace
+
+namespace report {
+
+void Show(HINSTANCE inst, HWND owner) { Open(inst, owner, false, {}, {}); }
+
+void ShowBug(HINSTANCE inst, HWND owner, std::vector<DeviceStatus> devices, std::vector<std::wstring> unsupported) {
+    Open(inst, owner, true, std::move(devices), std::move(unsupported));
 }
 
 bool PreTranslate(MSG* msg) { return g_wnd && IsDialogMessageW(g_wnd, msg); }
