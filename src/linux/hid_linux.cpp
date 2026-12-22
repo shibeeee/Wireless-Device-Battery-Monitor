@@ -147,6 +147,9 @@ int InterfaceOf(const fs::path& sysPath) {
 
 }  // namespace
 
+// Container ids are a Windows concept; empty means "unknown".
+std::wstring HidContainer(const std::wstring&) { return {}; }
+
 std::vector<HidColl> EnumHid() {
     std::vector<HidColl> out;
     std::error_code ec;

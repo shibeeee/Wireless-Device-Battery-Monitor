@@ -5,7 +5,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: [src/**, res/**, lang/**, Makefile, scripts/generate-version.ps1, .github/workflows/release.yml]
+    paths: [src/**, "!src/linux/**", res/**, lang/**, Makefile, scripts/generate-version.ps1]
   workflow_dispatch:  # the "Run workflow" button
 
 permissions:
