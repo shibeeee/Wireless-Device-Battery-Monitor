@@ -2,7 +2,7 @@
 
 The full reference, mostly written by the [original project](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). For a quick start, see the [front page](../README.md).
 
-> **In this fork:** each release is a portable `BatteryHub.exe` with no installer, no automatic updates and no bundled HeadsetControl. The sections about those describe the original project's releases. It also differs in a few defaults: every battery alert is off, and levels refresh every 15 seconds (every 5 minutes while nobody uses the PC).
+> **In this fork:** updates come from this repository, and releases are built and published by GitHub Actions without a maintainer signature. Winget, Scoop and Store packages are the original app. A few defaults differ too: every battery alert is off, and levels refresh every 15 seconds (every 5 minutes while nobody uses the PC).
 
 **Contents:** [Display](#display) · [Smart Battery Alerts (experimental)](#smart-battery-alerts-experimental) · [Now playing](#now-playing) · [App volumes](#app-volumes) · [Battery history & insights](#battery-history--insights) · [Microphone and headset mute](#microphone-and-headset-mute) · [Disconnect idle Bluetooth controllers](#disconnect-idle-bluetooth-controllers) · [Headset settings (HeadsetControl, opt-in)](#headset-settings-headsetcontrol-opt-in) · [Supported devices](#supported-devices) · [Install](#install) · [Updates on Windows](#updates-on-windows) · [Command line](#command-line) · [Build](#build) · [Linux](#linux) · [Limitations](#limitations) · [How it works](#how-it-works) · [Translations](#translations) · [Credits](#credits) · [License](#license)
 
@@ -344,18 +344,16 @@ These reports cover the listed connection modes and behaviors; battery confirmat
 
 ## Install
 
-[![Latest version](https://img.shields.io/github/v/release/krisgfx9/Wireless-Device-Battery-Monitor?label=latest%20version&style=for-the-badge)](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/releases/latest)
-
-1. Download **`BatteryHub-Setup-<version>.exe`** from the [latest release](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/releases/latest).
+1. Download **`BatteryHub-Setup.exe`** from the [latest release](https://github.com/shibeeee/Wireless-Device-Battery-Monitor/releases/latest). An installed copy of the original app is replaced and keeps its settings.
 2. Run the installer. The default per-user installation needs no administrator rights.
    **Install for all users** requires administrator permission. Windows may show a SmartScreen warning because the app is not code-signed (see below).
 3. No separate runtime is required. HeadsetControl is bundled for the headsets that use it; check your device's table entry and [Limitations](#limitations) for any setup or firmware requirements.
 
 The installer adds a Start menu entry and an uninstaller (*Settings → Apps*), and can start the app
-when you sign in. Prefer no installer? Download `BatteryHub-<version>-portable.zip`, unzip it
+when you sign in. Prefer no installer? Download `BatteryHub-portable.zip`, unzip it
 anywhere and run `BatteryHub.exe`.
 
-**With [Scoop](https://scoop.sh):** this repository is also a Scoop bucket. It installs the portable zip
+**The original app with [Scoop](https://scoop.sh):** its repository is also a Scoop bucket. It installs the portable zip
 for the current user, with a Start menu shortcut, and needs no administrator rights:
 
 ```powershell
@@ -382,9 +380,8 @@ same, and automatic checks never show a notification or dialog. Turn off
 **Automatically check for updates** in the menu to disable background checks.
 
 For an installed copy, click the update entry and **Download and install**. Nothing is installed
-without that click. The app downloads the release's `SHA256SUMS.txt` and its signature, checks the
-signature against the maintainer's public key built into the app, downloads the Windows installer,
-and runs it only if its SHA-256 is the one in the signed list (and the one GitHub lists for it). It
+without that click. The app downloads the Windows installer and runs it only if its SHA-256 is the
+one in the release's `SHA256SUMS.txt` and the one GitHub lists for the file. It
 then updates the existing installation. Settings and startup preference are
 preserved, and the app reopens after installation. An installation for all users can ask for
 administrator permission. **Release notes** opens the official release page; **Later** keeps
@@ -397,11 +394,9 @@ found release stays in the menu until a successful check supersedes it or it is 
 Cancelling a download waits for the current network operation to finish its finite timeout.
 The installer never restarts Windows automatically.
 
-**Why updates are safe to install:** the signing key never goes to GitHub. The maintainer signs
-each release's checksum list on their own PC (see [docs/releasing.md](releasing.md)), so
-even someone who took over the GitHub account or its build workflow could not publish an update
-the app would install. A release without a valid signature is shown in the menu but can only be
-downloaded by hand. The signature does not replace Windows' own SmartScreen or UAC prompts.
+**What the check covers:** a damaged or swapped download is refused. The original project also signs
+its releases with a key kept off GitHub; this fork does not, so whoever controls this repository
+controls the updates.
 
 Install the first release containing this feature manually once. Development/test builds disable
 official update checks so local changes cannot be replaced accidentally. Updates for Linux and

@@ -122,9 +122,10 @@ Result FetchRelease() {
         WinHttpCloseHandle(session);
         return out;
     }
+    std::wstring path = L"/repos/" + Widen(Repository) + L"/releases/latest";
     HINTERNET connection = WinHttpConnect(session, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     HINTERNET req = connection ? WinHttpOpenRequest(connection, L"GET",
-        L"/repos/krisgfx9/Wireless-Device-Battery-Monitor/releases/latest", nullptr,
+        path.c_str(), nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
     DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     bool configured = req && WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
@@ -448,17 +449,12 @@ Result DownloadRelease() {
     if (out.release.tag.empty()) { out.error = L"This update is no longer available. Check for updates again."; return out; }
     if (!out.release.CanInstall()) { out.error = L"This release has no signed Windows installer yet. Please use Release notes to download it manually."; return out; }
     ULONGLONG deadline = GetTickCount64() + 600000;
-    // First the maintainer's signature: the setup is only accepted if its hash is in a checksum list
-    // signed with a key GitHub never sees, and the same hash GitHub lists for the file.
-    std::string sums, signature, signedHash;
-    std::string setupName = "BatteryHub-Setup-" + VersionText(out.release.version) + ".exe";
+    // The setup's hash has to be the same in the release's checksum list and in what GitHub lists for the file.
+    std::string sums, listedHash;
     if (!GetText(out.release.sumsUrl, out.release.sumsSize, deadline, sums) ||
-        !GetText(out.release.signatureUrl, out.release.signatureSize, deadline, signature)) {
-        out.error = cancelled ? L"Update download cancelled." : L"Could not download the update's signature. Please try again later.";
-        return out;
-    }
-    if (!VerifyReleaseSignature(sums, signature) || !SignedHash(sums, setupName, signedHash) || signedHash != out.release.sha256) {
-        out.error = L"The update's signature is not valid, so it was not downloaded. Your current version was kept.";
+        !SignedHash(sums, SetupName, listedHash) || listedHash != out.release.sha256) {
+        out.error = cancelled ? L"Update download cancelled." :
+            L"The update could not be downloaded or its integrity could not be verified. Your current version was kept.";
         return out;
     }
     std::wstring directory = NewDownloadDirectory();

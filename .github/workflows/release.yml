@@ -5,7 +5,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: [src/**, "!src/linux/**", res/**, lang/**, Makefile, scripts/generate-version.ps1]
+    paths: [src/**, "!src/linux/**", res/**, lang/**, Makefile, installer/**, scripts/generate-version.ps1]
   workflow_dispatch:  # the "Run workflow" button
 
 permissions:
@@ -35,6 +35,8 @@ jobs:
           if [ -n "$last" ]; then
             IFS=. read -r major minor patch <<< "${last#v}"
             version="$major.$minor.$((patch + 1))"
+            # 2.0.0 is above the original project's 1.x, whose version the updater may have remembered.
+            [ "$major" -ge 2 ] || version=2.0.0
             git log --first-parent --format='- %s' "$last..HEAD" > notes.md
           else
             version=1.0.0
@@ -42,21 +44,58 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      # The "dev" channel keeps the original project's updater from replacing this fork's app.
+      # "stable" turns the updater on; it reads this repository's releases.
       - name: Build and test
         shell: msys2 {0}
         run: |
-          make VERSION="$VERSION" CHANNEL=dev
-          make test VERSION="$VERSION" CHANNEL=dev
+          make VERSION="$VERSION" CHANNEL=stable
+          make test VERSION="$VERSION" CHANNEL=stable
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          ./installer/build-installer.ps1 -Version $env:VERSION
+          mkdir out
+          mv "dist/BatteryHub-Setup-$env:VERSION.exe" out/BatteryHub-Setup.exe
+          mv "dist/BatteryHub-$env:VERSION-portable.zip" out/BatteryHub-portable.zip
+          # GPL source of the bundled HeadsetControl
+          Invoke-WebRequest https://github.com/Sapd/HeadsetControl/releases/download/4.3.0/headsetcontrol-4.3.0.tar.gz -OutFile out/headsetcontrol-4.3.0.tar.gz
+          if ((Get-FileHash out/headsetcontrol-4.3.0.tar.gz).Hash -ne '918dcacf8aef347744b36b2d259d76880fa64b3869f0f8ef26b6576b873d28a7') { throw 'checksum mismatch' }
+
+      - name: Check that it replaces the original app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest https://github.com/krisgfx9/Wireless-Device-Battery-Monitor/releases/download/v1.1.4/BatteryHub-Setup-1.1.4.exe -OutFile original.exe
+          if ((Get-FileHash original.exe).Hash -ne '1f75cb9e64ef43a82742a0410e0859f91410d2d225b081b660aa76df420ea9f8') { throw 'checksum mismatch' }
+          $exe = "$env:LOCALAPPDATA\Programs\BatteryHub\BatteryHub.exe"
+          $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER'
+          function Install($setup, $more) {
+            $p = Start-Process $setup ($silent + $more) -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$setup exited with $($p.ExitCode)" }
+          }
+          Install ./original.exe '/TASKS='          # not started with Windows
+          $old = Start-Process $exe -PassThru
+          Start-Sleep 5
+          if ($old.HasExited) { throw 'The original did not keep running, so closing it is not tested' }
+          Install ./out/BatteryHub-Setup.exe @()
+          if (-not $old.HasExited) { throw 'The original is still running' }
+          $version = (Get-Item $exe).VersionInfo.ProductVersion
+          $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').WirelessBattery
+          $listed = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'BatteryHub')
+          "version $version, startup $run, installed $($listed.DisplayVersion)"
+          if ($version -ne $env:VERSION -or $run -ne "`"$exe`"" -or $listed.Count -ne 1 -or $listed[0].DisplayVersion -ne $env:VERSION) { throw 'The original was not replaced' }
+          $new = Start-Process $exe -PassThru
+          Start-Sleep 5
+          if ($new.HasExited) { throw 'The new version did not keep running' }
+          Start-Process $exe '--quit' -Wait
 
       - name: Publish
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir out
-          cp BatteryHub.exe out/
-          cp LICENSE out/LICENSE.txt
-          (cd out && 7z a -tzip BatteryHub.zip BatteryHub.exe LICENSE.txt && sha256sum BatteryHub.exe BatteryHub.zip > SHA256SUMS.txt)
-          gh release create "v$VERSION" out/BatteryHub.exe out/BatteryHub.zip out/SHA256SUMS.txt \
+          (cd out && sha256sum BatteryHub-Setup.exe BatteryHub-portable.zip > SHA256SUMS.txt)
+          gh release create "v$VERSION" out/* \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BatteryHub $VERSION" --notes-file notes.md

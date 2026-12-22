@@ -4,7 +4,9 @@
 
 namespace updates {
 constexpr std::uint64_t MaxDownloadBytes = 100ULL * 1024 * 1024;
-constexpr const char* Repository = "krisgfx9/Wireless-Device-Battery-Monitor";
+constexpr const char* Repository = "shibeeee/Wireless-Device-Battery-Monitor";
+// No version in the name, so the README can link to releases/latest/download/.
+constexpr const char* SetupName = "BatteryHub-Setup.exe";
 
 struct Version {
     unsigned major = 0, minor = 0, patch = 0;
@@ -17,13 +19,13 @@ struct ReleaseInfo {
     Version version;
     std::string tag, page, download, sha256;
     std::uint64_t size = 0;
-    // SHA256SUMS.txt and its maintainer signature (see update_signature.h); both are required.
-    std::string sumsUrl, signatureUrl;
-    std::uint64_t sumsSize = 0, signatureSize = 0;
+    // SHA256SUMS.txt is required. This fork's releases are built and published by GitHub Actions, so unlike the
+    // original project's they carry no maintainer signature.
+    std::string sumsUrl;
+    std::uint64_t sumsSize = 0;
     bool CanInstall() const {
         return !download.empty() && sha256.size() == 64 && size > 0 && size <= MaxDownloadBytes &&
-               !sumsUrl.empty() && sumsSize > 0 && sumsSize <= 64 * 1024 &&
-               !signatureUrl.empty() && signatureSize > 0 && signatureSize <= 1024;
+               !sumsUrl.empty() && sumsSize > 0 && sumsSize <= 64 * 1024;
     }
 };
 enum class ReleaseResult { Invalid, NoUpdate, Available };

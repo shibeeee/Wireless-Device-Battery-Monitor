@@ -36,6 +36,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
+; Always offer "start when I sign in" ticked, also over a copy of the original app where it was not.
+UsePreviousTasks=no
 ; English, or Simplified Chinese on a Chinese Windows (PR #43); no language prompt.
 ShowLanguageDialog=auto
 ; Authenticode signing, only when build-installer.ps1 gets -SignCommand (it defines Sign and the "sign" tool).
@@ -232,6 +234,7 @@ begin
     InstallFinished := True;
   if (CurStep = ssPostInstall) and not IsUpdate() then
   begin
+    QuitRunningApp();  { first install here: close a portable copy, or the new one could not start }
     { Same value the app's own "Start with Windows" menu item writes, so the two stay in sync. }
     if WizardIsTaskSelected('autostart') then
       RegWriteStringValue(HKCU, RunKey, 'WirelessBattery', InstalledRunValue())
